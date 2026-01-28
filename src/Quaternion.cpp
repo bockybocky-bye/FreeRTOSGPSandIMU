@@ -122,9 +122,7 @@ void quat_correct(float q[4], const float dtheta[3]) {
     dq[2] = 0.5f * dtheta[1];
     dq[3] = 0.5f * dtheta[2];
 
-    // 3. คำนวณ q_new = q_old ⊗ dq (Right Multiply / Local Update)
-    // สังเกต: qo (เก่า) จะคูณนำหน้า dq (Error)
-    // q_new = q ⊗ dq
+
     // 3. คำนวณ q_new = q_old ⊗ dq (Right Multiply / Local Update)
     // สังเกต: qo (เก่า) จะคูณนำหน้า dq (Error)
     // q_new = q ⊗ dq

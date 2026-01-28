@@ -126,7 +126,7 @@ void eskf15_predict(eskf15_t* s, const float gyro[3], const float acc[3], float 
   if (dt > 0.05f) dt = 0.05f; 
 
   // ------------------------------------------------------------
-  // 0) debias IMU: w = wm - bg,   f = am - ba
+  // 0) debias IMU: w = wm - bg,   f = am - ba / a = am - ba
   float w[3] = { gyro[0]-s->bg[0], gyro[1]-s->bg[1], gyro[2]-s->bg[2] };
   float f_b[3] = { acc[0]-s->ba[0], acc[1]-s->ba[1], acc[2]-s->ba[2] };
 
