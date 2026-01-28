@@ -1,0 +1,423 @@
+#include <Arduino.h>
+#include <Wire.h>
+
+#include "imu9250.h"
+#include "GPS_ENU.h"
+#include "ahrs.h"       // Madgwick/Mahony
+#include "eskf15.h"     // EKF ที่เราเขียน
+#include "Quaternion.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "esp_timer.h"
+
+// ===================== CONFIG =====================
+static const char* TAG_MAIN = "main";  // Tag สำหรับ Setup/Loop
+static const char* TAG_GPS  = "gps";   // Tag สำหรับ GPS Task
+static const char* TAG_FUS  = "fusion";// Tag สำหรับ Fusion Task
+static const char* TAG_LOG  = "logger";// Tag สำหรับ Logger
+
+
+// ===================== CONFIG =====================
+static const int SDA_PIN = 21;
+static const int SCL_PIN = 22;
+
+
+static const int GPS_UART = 1;
+static const int GPS_RX   = 16;
+static const int GPS_TX   = 17;
+static const uint32_t GPS_BAUD = 9600;
+
+static const int   MIN_SATS = 5; // ลดลงหน่อยเผื่อทดสอบยาก
+static const float MAX_HDOP = 5.0f;
+static const int   AUTO_ORIGIN_GOOD_COUNT = 5;
+
+// Rates
+static const int IMU_HZ = 100;           // EKF รัน 100Hz กำลังดีสำหรับ ESP32
+static const int GPS_PARSE_HZ = 100;     
+static const int LOG_HZ = 10;             
+
+// ===================== ENUMS & STRUCTS =====================
+typedef enum {
+    MODE_AHRS = 0,
+    MODE_EKF ,
+    MODE_RAW
+} FusionMode;
+
+typedef struct {
+  uint64_t t_us;
+  uint32_t seq;
+  float ax, ay, az; // m/s^2 (calibrated)
+  float gx, gy, gz; // rad/s
+  float mx, my, mz; // uT
+  uint8_t mag_new;
+  float dt;         // pre-calculated dt
+} imu_msg_t;
+
+typedef struct {
+  uint64_t t_us;
+  uint32_t seq;
+  uint8_t fix_valid;
+  uint8_t origin_set;
+  float   E_m, N_m, U_m;
+} gps_msg_t;
+
+typedef enum {
+  GPS_CMD_NONE = 0,
+  GPS_CMD_SET_ORIGIN,
+  GPS_CMD_CLEAR_ORIGIN,
+  GPS_CMD_TOGGLE_RAW,
+  SYS_CMD_MODE_AHRS, // เพิ่มคำสั่งเปลี่ยนโหมด
+  SYS_CMD_MODE_EKF,
+  SYS_CMD_MODE_RAW
+} gps_cmd_t;
+
+typedef struct{
+  uint64_t t_us;
+  uint32_t seq;
+  uint8_t  mode; // 0=AHRS, 1=EKF
+
+  float q0,q1,q2,q3;
+  float roll_deg, pitch_deg, yaw_deg;
+  float pos_E, pos_N, pos_U; // เพิ่ม position
+
+  // Raw Sensor Data (เพิ่มตรงนี้)
+  float ax, ay, az;
+  float gx, gy, gz;
+  float mx, my, mz;
+
+  // EKF Estimated Biases (สิ่งที่ EKF เรียนรู้)
+  float bgx, bgy, bgz; // Bias Gyro
+  float bax, bay, baz; // Bias Accel
+
+  // Diagnostic
+  float acc_norm;
+  uint8_t use_mag;
+  uint8_t gps_fix;
+} state_msg_t;
+
+// ===================== GLOBALS =====================
+static QueueHandle_t qImu = NULL;
+static QueueHandle_t qGps = NULL;
+static QueueHandle_t qCmd = NULL; // รวม Command GPS/System ไว้ด้วยกัน
+static QueueHandle_t qState = NULL;
+
+// Global Objects (เพื่อความง่ายในการ Debug)
+static gps_enu_ctx_t gps;
+static AHRSState ahrs;
+static eskf15_t ekf; 
+
+// Config Constants
+static const float DECLINATION_DEG =  -0.6509f; // Bangkok
+static FusionMode current_mode = MODE_AHRS; // Default Mode
+
+// Calibration Data (User Provided)
+static const bool  USE_SAVED_ACC_CAL = true;
+static const float ACC_BX = 0.631598f;
+static const float ACC_BY = 0.328748f;
+static const float ACC_BZ = -1.523107f;
+static const float ACC_SX = 1.002661f;
+static const float ACC_SY = 1.003251f;
+static const float ACC_SZ = 0.987523f;
+
+// Helper: Wrap Angle
+static float wrap_pi(float x) {
+    while (x > M_PI) x -= 2.0f * M_PI;
+    while (x < -M_PI) x += 2.0f * M_PI;
+    return x;
+}
+
+// ===================== TASK: IMU =====================
+static void task_imu(void*) {
+    TickType_t lastWake = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(1000 / IMU_HZ);
+
+    Imu9250Data imu;
+    uint32_t seq = 0;
+    uint64_t prev_us = esp_timer_get_time();
+
+    for (;;) {
+    imu9250_read(imu); // อ่านค่า (Driver ควร Apply Calib ให้แล้วถ้าตั้งไว้)
+
+    uint64_t now_us = esp_timer_get_time();
+    float dt = (now_us - prev_us) * 1e-6f;
+    prev_us = now_us;
+    if(dt > 0.1f) dt = 0.1f; // Clamp
+
+    imu_msg_t m;
+    m.t_us = now_us;
+    m.seq  = ++seq;
+    m.dt   = dt;
+
+    m.ax = imu.ax; m.ay = imu.ay; m.az = imu.az;
+    m.gx = imu.gx; m.gy = imu.gy; m.gz = imu.gz;
+    m.mx = imu.mx; m.my = imu.my; m.mz = imu.mz;
+    m.mag_new = imu9250_mag_was_updated();
+
+    xQueueOverwrite(qImu, &m);
+    vTaskDelayUntil(&lastWake, period);
+    }
+}
+
+// ===================== TASK: GPS =====================
+static void task_gps(void*) {
+    TickType_t lastWake = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(1000 / GPS_PARSE_HZ);
+    uint32_t seq = 0;
+
+    for (;;) {
+    // Check Commands
+    gps_cmd_t cmd;
+    while (qCmd && xQueueReceive(qCmd, &cmd, 0) == pdTRUE) {
+        if (cmd == GPS_CMD_SET_ORIGIN) gps_enu_set_origin_from_last_fix(&gps);
+        else if (cmd == GPS_CMD_CLEAR_ORIGIN) gps_enu_clear_origin(&gps);
+        else if (cmd == GPS_CMD_TOGGLE_RAW) gps.print_raw_nmea = !gps.print_raw_nmea;
+        else if (cmd == SYS_CMD_MODE_AHRS) current_mode = MODE_AHRS;
+        else if (cmd == SYS_CMD_MODE_EKF) {
+            current_mode = MODE_EKF;
+            eskf15_init(&ekf); // Reset EKF เมื่อสลับโหมดมา
+            ESP_LOGW(TAG_GPS, ">>> EKF RESET <<<");
+        }
+    }
+
+    if (gps_enu_update(&gps)) {
+        gps_msg_t g;
+        g.t_us = esp_timer_get_time();
+        g.seq  = ++seq;
+        g.fix_valid = gps.fix_valid;
+        g.origin_set = gps.origin_set;
+        g.E_m = gps.E_m; g.N_m = gps.N_m; g.U_m = gps.U_m;
+        
+        xQueueOverwrite(qGps, &g);
+    }
+    vTaskDelayUntil(&lastWake, period);
+    }
+}
+
+// ===================== TASK: FUSION (MAIN) =====================
+static void task_fusion(void*) {
+    imu_msg_t m;
+    gps_msg_t g_last = {0};
+    uint32_t last_gps_seq = 0;
+
+    // Init AHRS
+    ahrs_init(&ahrs,6.2f,0.02f);
+
+    // Init EKF
+    eskf15_init(&ekf);
+    // Tune Noise: Acc=0.2, Gyro=0.02, Bias=small
+    eskf15_set_process_noise(&ekf, 0.2f, 0.02f, 0.001f, 0.001f);
+
+    // Wait for sensor stable
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    ESP_LOGI(TAG_FUS, "Fusion Task Started"); // เปลี่ยนตรงนี้
+
+    for (;;) {
+    // 1. Wait for IMU (Blocking) - This dictates the loop rate
+    if (xQueueReceive(qImu, &m, portMAX_DELAY) != pdTRUE) continue;
+
+    // 2. Check GPS (Non-blocking)
+    bool new_gps = false;
+    gps_msg_t g_curr;
+    if (xQueuePeek(qGps, &g_curr, 0) == pdTRUE) {
+        if (g_curr.seq != last_gps_seq) {
+            g_last = g_curr;
+            last_gps_seq = g_curr.seq;
+            new_gps = true;
+        }
+    }
+
+    // Output container
+    state_msg_t s;
+    s.t_us = m.t_us;
+    s.seq = m.seq;
+    s.mode = (uint8_t)current_mode;
+    s.gps_fix = g_last.fix_valid;
+
+    // Copy Raw Data
+    s.ax = m.ax; s.ay = m.ay; s.az = m.az;
+    s.gx = m.gx; s.gy = m.gy; s.gz = m.gz;
+    s.mx = m.mx; s.my = m.my; s.mz = m.mz;
+    
+    // Default Biases = 0
+    s.bgx = 0; s.bgy = 0; s.bgz = 0;
+    s.bax = 0; s.bay = 0; s.baz = 0;
+    
+    if (current_mode == MODE_RAW){
+        // ไม่ต้องคำนวณ AHRS/EKF ก็ได้ หรือจะให้มันรัน AHRS แบ็กกราวด์ก็ได้
+        // แต่เพื่อความเร็วในการดูค่าดิบ เราปล่อยว่างไว้
+        s.roll_deg = 0; s.pitch_deg = 0; s.yaw_deg = 0;
+        s.pos_E = 0; s.pos_N = 0; s.pos_U = 0;
+    }
+    // ================= MODE: AHRS =================
+    else if (current_mode == MODE_AHRS) {
+        // Simple Mag fusion
+        ahrs_update(&ahrs, m.gx, m.gy, m.gz, m.ax, m.ay, m.az, m.mx, m.my, m.mz, m.dt);
+        
+        // Output
+        s.q0=ahrs.q[0]; s.q1=ahrs.q[1]; s.q2=ahrs.q[2]; s.q3=ahrs.q[3];
+        ahrs_get_rpy_deg(&ahrs, DECLINATION_DEG, &s.roll_deg, &s.pitch_deg, &s.yaw_deg);
+        s.pos_E = 0; s.pos_N = 0; s.pos_U = 0; // AHRS doesn't track position
+    } 
+
+    // ================= MODE: EKF =================
+    else {
+        // A. Predict (IMU)
+        // เตรียมข้อมูลใส่ Array ตามที่ function ต้องการ
+        float gyro_in[3] = {m.gx, m.gy, m.gz};
+        float acc_in[3]  = {m.ax, m.ay, m.az};
+
+        eskf15_predict(&ekf, gyro_in, acc_in, m.dt); // <--- แก้ตรงนี้ ส่งเป็น Array
+
+        // B. Update (GPS)
+        if (new_gps && g_last.fix_valid && g_last.origin_set) {
+            float pos[3] = {g_last.E_m, g_last.N_m, g_last.U_m};
+            // Update E/N with normal trust (2.0m), U with low trust (10m)
+            eskf15_update_gps_pos(&ekf, pos, 2.0f, 10.0f);
+        }
+
+        // C. Constraints (Ground Test / Boat Logic)
+        
+        // C1. Height Constraint (Lock Z = 0)
+        // เพื่อป้องกันค่า Altitude ไหลเวลา GPS แกว่ง
+        eskf15_update_height_constraint(&ekf, 0.0f, 0.1f);
+
+        // C2. Heading Constraint (Mag Fix)
+        // คำนวณ Yaw จาก Magnetometer (ใช้สูตร Tilt-Compensated จะดีกว่าถ้ามี)
+        // อันนี้ใช้สูตร Basic atan2(my, mx) สำหรับวางพื้นราบ
+        float mag_yaw_rad = atan2f(m.my, m.mx) + (DECLINATION_DEG * M_PI/180.0f);
+        mag_yaw_rad = wrap_pi(mag_yaw_rad);
+        
+        // เชื่อถือเข็มทิศประมาณ 0.2 rad (~11 องศา)
+        eskf15_update_heading(&ekf, mag_yaw_rad, 0.2f);
+
+        // Output
+        float r, p, y;
+        quat_to_euler(ekf.q, &r, &p, &y); // ต้องมี func นี้ใน Quaternion.h
+        s.q0=ekf.q[0]; s.q1=ekf.q[1]; s.q2=ekf.q[2]; s.q3=ekf.q[3];
+        s.roll_deg  = r * 180.0f / M_PI;
+        s.pitch_deg = p * 180.0f / M_PI;
+        s.yaw_deg   = y * 180.0f / M_PI;
+        if(s.yaw_deg < 0) s.yaw_deg += 360.0f;
+
+        s.pos_E = ekf.p[0];
+        s.pos_N = ekf.p[1];
+        s.pos_U = ekf.p[2];
+        // *** ดึงค่า Bias ที่ EKF เรียนรู้ได้ออกมา ***
+        // (ต้องเช็ค struct eskf15_t ว่าชื่อตัวแปรคืออะไร ปกติคือ b_gyro, b_acc)
+        s.bgx = ekf.bg[0]; s.bgy = ekf.bg[1]; s.bgz = ekf.bg[2];
+        s.bax = ekf.ba[0];  s.bay = ekf.ba[1];  s.baz = ekf.ba[2];
+
+    }
+
+    // Common Diagnostics
+    s.acc_norm = sqrtf(m.ax*m.ax + m.ay*m.ay + m.az*m.az);
+    s.use_mag = 1;
+
+    // Send to Logger
+    xQueueOverwrite(qState, &s);
+    }
+}
+
+// ===================== TASK: LOGGER =====================
+static void task_logger(void*) {
+    state_msg_t s;
+    for (;;) {
+        if (s.mode == MODE_RAW){
+                ESP_LOGI(TAG_LOG, "RAW: A[%.2f %.2f %.2f] G[%.3f %.3f %.3f] M[%.1f %.1f %.1f]",
+                   s.ax, s.ay, s.az,
+                   s.gx, s.gy, s.gz,
+                   s.mx, s.my, s.mz
+                );
+        }
+        else if (s.mode == MODE_AHRS) {
+            ESP_LOGI(TAG_LOG, "[AHRS] RPY: %6.1f %6.1f %6.1f | |A|: %.2f",
+                    s.roll_deg, s.pitch_deg, s.yaw_deg, s.acc_norm);
+        }
+        else if (s.mode == MODE_EKF) {
+            // คำนวณค่า Gyro ที่ถูกแก้ Bias แล้ว (Corrected Gyro)
+            float corr_gx = s.gx - s.bgx;
+            float corr_gy = s.gy - s.bgy;
+            float corr_gz = s.gz - s.bgz;
+
+            float corr_ax = s.ax - s.bax;
+            float corr_ay = s.ay - s.bay;
+            float corr_az = s.az - s.baz;
+
+            // --- แสดงผล ---
+            // บรรทัดนี้จะยาวหน่อยนะครับ ผมจัดกลุ่มให้ดูง่ายๆ
+            // 1. มุม (RPY)
+            // 2. Pos (N, E)
+            // 3. Acc Z (เทียบ ดิบ -> แก้แล้ว) *ควรได้ใกล้ 9.8*
+            // 4. Gyro Z (เทียบ ดิบ -> แก้แล้ว) *ควรได้ใกล้ 0.0*
+
+            ESP_LOGI(TAG_LOG, "[EKF] RPY:%4.0f %4.0f %4.0f | P:%.1f %.1f | Az:%.2f->%.2f | Gz:%.3f->%.3f",
+                s.roll_deg, s.pitch_deg, s.yaw_deg,  
+                s.pos_E, s.pos_N,                    
+                s.az, corr_az,                       
+                s.gz, corr_gz                        
+            );
+            // ถ้าอยากดู Bias ล้วนๆ ให้เปิดบรรทัดนี้ครับ
+            // Serial.printf("    BIAS ACC[%.3f %.3f %.3f] GYR[%.3f %.3f %.3f]\n", s.bax, s.bay, s.baz, s.bgx, s.bgy, s.bgz);
+        }
+        // Limit log rate handled by sender or delay here (sender puts 100Hz, we read all but print slow?)
+        // Better: logic in sender or just delay. 
+        // Since we use Overwrite, we just read the latest.
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000/LOG_HZ)); 
+    }
+
+// ===================== SETUP & LOOP =====================
+void setup() {
+    Serial.begin(115200);
+    delay(500);
+
+    // 1. Init Hardware
+    Wire.begin(SDA_PIN, SCL_PIN);
+    Wire.setClock(400000);
+    imu9250_init();
+    if(USE_SAVED_ACC_CAL) {
+        imu9250_set_accel_calibration(ACC_BX, ACC_BY, ACC_BZ, ACC_SX, ACC_SY, ACC_SZ);
+        Serial.println("IMU Calibrated");
+        }
+
+    gps_enu_init(&gps);
+    gps_enu_begin(&gps, GPS_UART, GPS_BAUD, GPS_RX, GPS_TX);
+    gps_enu_set_quality_gate(&gps, MIN_SATS, MAX_HDOP);
+    gps_enu_set_auto_origin(&gps, true, AUTO_ORIGIN_GOOD_COUNT);
+
+    // 2. Create Queues
+    qImu = xQueueCreate(1, sizeof(imu_msg_t));
+    qGps = xQueueCreate(1, sizeof(gps_msg_t));
+    qCmd = xQueueCreate(10, sizeof(gps_cmd_t));
+    qState = xQueueCreate(1, sizeof(state_msg_t));
+
+    // 3. Start Tasks
+    xTaskCreatePinnedToCore(task_imu,    "IMU",    4096, NULL, 5, NULL, 1);
+    xTaskCreatePinnedToCore(task_fusion, "FUSION", 8192, NULL, 4, NULL, 1); // Core 1 คำนวณ
+    xTaskCreatePinnedToCore(task_gps,    "GPS",    4096, NULL, 3, NULL, 0); // Core 0 I/O
+    xTaskCreatePinnedToCore(task_logger, "LOG",    4096, NULL, 2, NULL, 0);
+
+    Serial.println("System Started...");
+    Serial.println("Commands: 'a'=AHRS, 'k'=EKF, 'r'=RAW_old,'o'=SetOrigin, 'c'=ClearOrigin");
+    }
+
+void loop() {
+    if (Serial.available()) {
+        char c = Serial.read();
+        gps_cmd_t cmd = GPS_CMD_NONE;
+        
+        if (c == 'o') cmd = GPS_CMD_SET_ORIGIN;
+        if (c == 'c') cmd = GPS_CMD_CLEAR_ORIGIN;
+        if (c == 'n') cmd = GPS_CMD_TOGGLE_RAW;
+        if (c == 'a') cmd = SYS_CMD_MODE_AHRS;
+        if (c == 'k') cmd = SYS_CMD_MODE_EKF;
+        if (c == 'r') cmd = SYS_CMD_MODE_RAW; 
+
+        if (cmd != GPS_CMD_NONE && qCmd) {
+            xQueueSend(qCmd, &cmd, 0);
+        }
+    }
+    delay(50);
+}

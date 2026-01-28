@@ -1,0 +1,489 @@
+/*
+// ===================== TASK: LOGGER =====================
+static void task_logger(void*) {
+  TickType_t lastWake = xTaskGetTickCount();
+  const TickType_t period = pdMS_TO_TICKS(1000 / LOG_HZ);
+
+  imu_msg_t imu_last{};
+  gps_msg_t gps_last{};
+  bool haveImu = false;
+  bool haveGps = false;
+
+  for (;;) {
+    // ดึงของใหม่จาก mailbox ถ้ามี (ไม่บล็อก)
+    imu_msg_t mi;
+    if (qImu && xQueueReceive(qImu, &mi, 0) == pdTRUE) {
+      imu_last = mi;
+      haveImu = true;
+    }
+
+    gps_msg_t gg;
+    if (qGps && xQueueReceive(qGps, &gg, 0) == pdTRUE) {
+      gps_last = gg;
+      haveGps = true;
+    }
+
+    // print
+    uint64_t now = (uint64_t)esp_timer_get_time();
+    Serial.println("=== LOGGER ===");
+
+    if (haveImu) {
+      float imu_age_ms = (now - imu_last.t_us) / 1000.0f;
+      Serial.print("IMU age(ms)="); Serial.print(imu_age_ms, 1);
+      Serial.print(" seq="); Serial.print(imu_last.seq);
+
+      Serial.print("  acc=");
+      Serial.print(imu_last.ax, 3); Serial.print(",");
+      Serial.print(imu_last.ay, 3); Serial.print(",");
+      Serial.print(imu_last.az, 3);
+
+      Serial.print("  gyro=");
+      Serial.print(imu_last.gx, 4); Serial.print(",");
+      Serial.print(imu_last.gy, 4); Serial.print(",");
+      Serial.print(imu_last.gz, 4);
+
+      Serial.print("  mag=");
+      Serial.print(imu_last.mx, 2); Serial.print(",");
+      Serial.print(imu_last.my, 2); Serial.print(",");
+      Serial.print(imu_last.mz, 2);
+
+      Serial.print("  mag_new=");
+      Serial.println(imu_last.mag_new ? "1" : "0");
+    } else {
+      Serial.println("IMU: (no data yet)");
+    }
+
+    if (haveGps) {
+      float gps_age_ms = (now - gps_last.t_us) / 1000.0f;
+      Serial.print("GPS age(ms)="); Serial.print(gps_age_ms, 1);
+      Serial.print(" seq="); Serial.print(gps_last.seq);
+
+      Serial.print("  fix="); Serial.print(gps_last.fix_valid ? "YES" : "NO");
+      Serial.print("  origin="); Serial.println(gps_last.origin_set ? "YES" : "NO");
+
+      Serial.print("lat,lon=");
+      Serial.print(gps_last.lat_deg, 8); Serial.print(",");
+      Serial.println(gps_last.lon_deg, 8);
+
+      Serial.print("alt="); Serial.print(gps_last.alt_m, 2);
+      Serial.print("  sats="); Serial.print(gps_last.sats);
+      Serial.print("  hdop="); Serial.println(gps_last.hdop, 2);
+
+      if (gps_last.origin_set) {
+        Serial.print("ENU(m)= E="); Serial.print(gps_last.E_m, 2);
+        Serial.print("  N="); Serial.print(gps_last.N_m, 2);
+        Serial.print("  U="); Serial.println(gps_last.U_m, 2);
+
+        if (gps_last.vel_valid) {
+          Serial.print("vE,vN(m/s)= "); Serial.print(gps_last.vE_mps, 2);
+          Serial.print(", "); Serial.println(gps_last.vN_mps, 2);
+        } else {
+          Serial.println("vE,vN(m/s)= (no speed/course)");
+        }
+      } else {
+        Serial.println("ENU(m)= (waiting origin...)");
+      }
+    } else {
+      Serial.println("GPS: (no data yet)");
+    }
+
+    vTaskDelayUntil(&lastWake, period);
+  }
+}
+
+
+
+*/
+#include <Arduino.h>
+#include <Wire.h>
+
+#include "imu9250.h"
+#include "GPS_ENU.h"
+#include "ahrs.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "esp_timer.h"
+
+// ===================== CONFIG =====================
+static const int SDA_PIN = 21;
+static const int SCL_PIN = 22;
+
+static const int GPS_UART = 1;
+static const int GPS_RX   = 16;   // ESP32 RX <- GPS TX
+static const int GPS_TX   = 17;   // ESP32 TX -> GPS RX (ไม่จำเป็นถ้าไม่ส่งคำสั่ง)
+static const uint32_t GPS_BAUD = 9600;
+
+static const int   MIN_SATS = 6;
+static const float MAX_HDOP = 2.5f;
+static const int   AUTO_ORIGIN_GOOD_COUNT = 10;
+
+// rates
+static const int IMU_HZ = 200;           // 200Hz
+static const int GPS_PARSE_HZ = 100;     // parse 100Hz (10ms) กัน UART buffer ค้าง
+static const int LOG_HZ = 10;            // print 10Hz
+
+static float Kp = 6.2f;
+static float Ki = 0.02f;
+
+// ===================== MESSAGE TYPES =====================
+typedef struct {
+  uint64_t t_us;
+  uint32_t seq;
+
+  float ax, ay, az; // m/s^2
+  float gx, gy, gz; // rad/s
+  float mx, my, mz; // uT
+  uint8_t mag_new;  // 1 เมื่อได้ sample mag ใหม่จริง
+} imu_msg_t;
+
+typedef struct {
+  uint64_t t_us;
+  uint32_t seq;
+
+  uint8_t fix_valid;
+  uint8_t origin_set;
+
+  double lat_deg;
+  double lon_deg;
+  float  alt_m;
+
+  int    sats;
+  float  hdop;
+
+  float  E_m, N_m, U_m;
+
+  uint8_t vel_valid;
+  float   vE_mps, vN_mps;
+} gps_msg_t;
+
+typedef enum {
+  GPS_CMD_NONE = 0,
+  GPS_CMD_SET_ORIGIN,
+  GPS_CMD_CLEAR_ORIGIN,
+  GPS_CMD_TOGGLE_RAW
+} gps_cmd_t;
+
+typedef struct{
+  uint64_t t_us;
+  uint32_t seq;
+
+  float q0,q1,q2,q3;  // quaternion
+  float roll_deg, pitch_deg, yaw_deg;
+  
+  //health
+  float acc_norm;
+  float gyro_norm;
+  uint32_t mag_age_us;
+  uint8_t use_mag;
+
+  // gps snapshot (ยังไม่ได้เอาไปใช้ fusion ก็แปะให้ logger ดู)
+  uint8_t gps_fix;
+  uint8_t gps_origin;
+  float gps_E, gps_N, gps_U;
+} state_msg_t;
+
+// ===================== GLOBALS =====================
+static QueueHandle_t qImu = nullptr;   // mailbox (len=1)
+static QueueHandle_t qGps = nullptr;   // mailbox (len=1)
+static QueueHandle_t qGpsCmd = nullptr;
+static QueueHandle_t qState = NULL;
+
+// ===== Accel 6-face calibration  =====
+static const bool  USE_SAVED_ACC_CAL = true;
+static const float ACC_BX = 0.631598f;   // m/s^2
+static const float ACC_BY = 0.328748f;
+static const float ACC_BZ = -1.523107f;
+
+static const float ACC_SX = 1.002661f;   // scale
+static const float ACC_SY = 1.003251f;
+static const float ACC_SZ = 0.987523f;
+
+static gps_enu_ctx_t gps;
+static AHRSState ahrs;
+static const float DECLINATION_DEG = -0.6862f; // เเก้ทุกครั้งที่เปลี่ยนตำเเหน่ง
+
+static inline float norm3(float x,float y,float z){
+  return sqrtf(x*x+y*y+z*z);
+}
+
+// ===================== TASK: IMU =====================
+static void task_imu(void*) {
+  TickType_t lastWake = xTaskGetTickCount();
+  const TickType_t period = pdMS_TO_TICKS(1000 / IMU_HZ);
+
+  Imu9250Data imu;          // local (ไม่แชร์ข้าม task)
+  uint32_t imu_seq = 0;
+
+  for (;;) {
+    imu9250_read(imu);
+
+    imu_msg_t m{};
+    m.t_us = (uint64_t)esp_timer_get_time();
+    m.seq  = ++imu_seq;
+
+    m.ax = imu.ax; m.ay = imu.ay; m.az = imu.az;
+    m.gx = imu.gx; m.gy = imu.gy; m.gz = imu.gz;
+    m.mx = imu.mx; m.my = imu.my; m.mz = imu.mz;
+
+    m.mag_new = imu9250_mag_was_updated() ? 1 : 0;
+
+    if (qImu) xQueueOverwrite(qImu, &m);
+
+    vTaskDelayUntil(&lastWake, period);
+  }
+}
+
+// ===================== TASK: GPS =====================
+static void task_gps(void*) {
+  TickType_t lastWake = xTaskGetTickCount();
+  const TickType_t period = pdMS_TO_TICKS(1000 / GPS_PARSE_HZ);
+
+  uint32_t gps_seq = 0;
+
+  for (;;) {
+    // ---- handle commands safely (จาก loop) ----
+    gps_cmd_t cmd;
+    while (qGpsCmd && xQueueReceive(qGpsCmd, &cmd, 0) == pdTRUE) {
+      if (cmd == GPS_CMD_SET_ORIGIN) {
+        gps_enu_set_origin_from_last_fix(&gps);
+      } else if (cmd == GPS_CMD_CLEAR_ORIGIN) {
+        gps_enu_clear_origin(&gps);
+      } else if (cmd == GPS_CMD_TOGGLE_RAW) {
+        gps.print_raw_nmea = !gps.print_raw_nmea;
+      }
+    }
+
+    // ---- parse + update ----
+    bool updated = gps_enu_update(&gps);
+
+    if (updated) {
+      gps_msg_t g{};
+      g.t_us = (uint64_t)esp_timer_get_time();
+      g.seq  = ++gps_seq;
+
+      g.fix_valid  = gps.fix_valid ? 1 : 0;
+      g.origin_set = gps.origin_set ? 1 : 0;
+
+      g.lat_deg = gps.lat_deg;
+      g.lon_deg = gps.lon_deg;
+      g.alt_m   = (float)gps.alt_m;
+
+      g.sats = gps.sats;
+      g.hdop = gps.hdop;
+
+      g.E_m = gps.E_m;
+      g.N_m = gps.N_m;
+      g.U_m = gps.U_m;
+
+      float vE, vN;
+      if (gps_enu_get_vel_en(&gps, &vE, &vN)) {
+        g.vel_valid = 1;
+        g.vE_mps = vE;
+        g.vN_mps = vN;
+      } else {
+        g.vel_valid = 0;
+        g.vE_mps = 0;
+        g.vN_mps = 0;
+      }
+
+      if (qGps) xQueueOverwrite(qGps, &g);
+    }
+
+    vTaskDelayUntil(&lastWake, period);
+  }
+}
+
+static void task_fusion(void*) {
+  imu_msg_t m;
+  bool haveAHRS = true;
+  bool haveEKF = false;
+  bool have_gps = false;
+  bool have = false;
+  uint64_t t_prev = 0;
+
+  // เก็บ mag ล่าสุด
+  float mx_last=0, my_last=0, mz_last=0;
+  uint32_t mag_age_us = 1000000;
+  for (;;){
+    if (haveAHRS) {
+      // รอ IMU -> fusion จะวิ่งตาม IMU rate
+      if (xQueueReceive(qImu, &m, portMAX_DELAY) != pdTRUE) continue;
+      // ดึง GPS ล่าสุดแบบไม่บล็อก (ถ้ามีก็อัปเดต snapshot)
+      if (qGps && xQueueReceive(qGps, &g_last, 0) == pdTRUE) {
+        have_gps = true;
+      }
+      have = true;
+      if (!have) continue;
+
+      float dt = 0.005f;
+      if (t_prev != 0) dt = (m.t_us - t_prev) * 1e-6f;
+      t_prev = m.t_us;
+      if (dt <= 0.0f) continue;
+      if (dt > 0.05f) dt = 0.05f;
+
+      //mag update logic
+      if (m.mag_new){
+        mx_last = m.mx; my_last = m.my; mz_last = m.mz;
+        mag_age_us = 0;
+      }
+      else{
+        mag_age_us += (uint32_t)(dt * 1e6f);
+      }
+      bool use_mag = (mag_age_us < 2000000); // <200ms
+      
+      //updata AHRS
+      if (use_mag){
+        ahrs_update(&ahrs,
+          m.gx, m.gy, m.gz,
+          m.ax, m.ay, m.az,
+          mx_last, my_last, mz_last,
+          dt);
+      }
+      else{
+        ahrs_update_imu(&ahrs,
+          m.gx, m.gy, m.gz,
+          m.ax, m.ay, m.az,
+          dt
+        );
+      }
+
+      // pack state
+      state_msg_t s;
+      s.seq = m.seq;
+      s.t_us = m.t_us;
+
+      s.q0 = ahrs.q[0]; s.q1 = ahrs.q[1];
+      s.q2 = ahrs.q[2]; s.q3 = ahrs.q[3];
+
+      float r,p,y;
+      ahrs_get_rpy_deg(&ahrs, DECLINATION_DEG, &r,&p,&y);
+      s.roll_deg = r;
+      s.pitch_deg = p;
+      s.yaw_deg = y;
+
+      s.acc_norm = norm3(m.ax, m.ay, m.az);
+      s.gyro_norm = norm3(m.gx, m.gy, m.gz);
+      s.mag_age_us = mag_age_us;
+      s.use_mag = use_mag ? 1 : 0;
+
+      if (qState) xQueueOverwrite(qState, &s);
+    }
+
+    if (haveEKF) {
+
+    }
+  }
+}
+
+
+
+// ===================== TASK: LOGGER =====================
+static void task_logger(void*) {
+  state_msg_t s;
+
+  Serial.println("\n=== Commands ===");
+  Serial.println("  a : mode = AHRS");
+  Serial.println("  k : mode = EKF (stub for now)");
+  Serial.println("================\n");
+
+  for(;;){
+    if (xQueueReceive(qState, &s, portMAX_DELAY) != pdTRUE) continue;
+
+    uint64_t now_us = (uint64_t)esp_timer_get_time();
+    float age_ms = (now_us - s.t_us) * 1e-3f;
+
+    Serial.print((g_mode==FUSION_AHRS) ? "AHRS" : "EKF ");
+    Serial.print(" age(ms)="); Serial.print(age_ms,2);
+    Serial.print(" seq="); Serial.print(s.seq);
+
+    Serial.print(" rpy=");
+    Serial.print(s.roll_deg,2); Serial.print(",");
+    Serial.print(s.pitch_deg,2); Serial.print(",");
+    Serial.print(s.yaw_deg,2);
+
+    Serial.print(" use_mag="); Serial.print((int)s.use_mag);
+    Serial.print(" mag_age(ms)="); Serial.print(s.mag_age_us/1000.0f,1);
+
+    Serial.print(" |a|="); Serial.print(s.acc_norm,3);
+    Serial.print(" |g|="); Serial.print(s.gyro_norm,4);
+
+    Serial.print("  GPS_fix=");
+    Serial.print((int)s.gps_fix);
+    Serial.print(" origin=");
+    Serial.print((int)s.gps_origin);
+    if (s.gps_origin) {
+      Serial.print(" ENU=");
+      Serial.print(s.gps_E,2); Serial.print(",");
+      Serial.print(s.gps_N,2); Serial.print(",");
+      Serial.print(s.gps_U,2);
+    }
+    Serial.println();
+  }
+}
+
+
+// ===================== SERIAL UI (loop) =====================
+static void printHelp() {
+  Serial.println("\n=== COMMANDS ===");
+  Serial.println("  o : set origin now (manual) จาก last fix");
+  Serial.println("  c : clear origin");
+  Serial.println("  n : toggle raw NMEA print (ระวัง spam)");
+  Serial.println("================\n");
+}
+
+// ===================== SETUP / LOOP =====================
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(400000);
+
+  imu9250_init();
+  if (USE_SAVED_ACC_CAL){
+    imu9250_set_accel_calibration(ACC_BX, ACC_BY, ACC_BZ, ACC_SX, ACC_SY, ACC_SZ);
+    Serial.println("Loaded accel 6-face calibration.");
+  }
+
+  gps_enu_init(&gps);
+  gps_enu_begin(&gps, GPS_UART, GPS_BAUD, GPS_RX, GPS_TX);
+  gps_enu_set_quality_gate(&gps, MIN_SATS, MAX_HDOP);
+  gps_enu_set_auto_origin(&gps, true, AUTO_ORIGIN_GOOD_COUNT);
+  gps_enu_set_print_raw(&gps, false);
+
+  // IMPORTANT: ใช้ xQueueOverwrite() => queue length ต้อง = 1
+  qImu = xQueueCreate(1, sizeof(imu_msg_t));
+  qGps = xQueueCreate(1, sizeof(gps_msg_t));
+  qGpsCmd = xQueueCreate(8, sizeof(gps_cmd_t));
+
+  // tasks (เลือก core ให้ชัด)
+  xTaskCreatePinnedToCore(task_imu,    "imu",    4096, nullptr, 3, nullptr, 1);
+  xTaskCreatePinnedToCore(task_gps,    "gps",    4096, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(task_logger, "logger", 6144, nullptr, 1, nullptr, 1);
+
+  Serial.println("✅ IMU+GPS+LOGGER tasks started");
+  Serial.println("Waiting for GPS fix / auto-origin...");
+  printHelp();
+}
+
+void loop() {
+  // ส่งคำสั่งให้ GPS task ผ่าน queue (ปลอดภัย ไม่ชนกัน)
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    gps_cmd_t cmd = GPS_CMD_NONE;
+
+    if (c == 'o') cmd = GPS_CMD_SET_ORIGIN;
+    if (c == 'c') cmd = GPS_CMD_CLEAR_ORIGIN;
+    if (c == 'n') cmd = GPS_CMD_TOGGLE_RAW;
+
+    if (cmd != GPS_CMD_NONE && qGpsCmd) {
+      xQueueSend(qGpsCmd, &cmd, 0);
+    }
+  }
+
+  // ไม่ต้องทำงานใน loop มาก ปล่อยให้ tasks ทำ
+  delay(10);
+}
+
