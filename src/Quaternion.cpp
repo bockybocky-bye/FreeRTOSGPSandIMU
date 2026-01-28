@@ -61,18 +61,40 @@ void euler_to_quat(float roll, float pitch, float yaw, float q[4])
 
 void quat_update(float q[4], float wx, float wy, float wz, float dt)
 {
-    float w[3] = {wx, wy, wz};
-    float Om[4][4];
-    quat_omega_matrix(w, Om);
+    // ===== ZOH closed-form propagation =====
+    // theta = ||w|| * dt
+    float wnorm = sqrtf(wx*wx + wy*wy + wz*wz);
 
-    float qdot[4] = {0.0f};
-    for (int i = 0; i < 4; i++)
-        for (int j = 0; j < 4; j++)
-            qdot[i] += 0.5f * Om[i][j] * q[j];
+    float dq[4];
 
-    // integrate
-    for (int i = 0; i < 4; i++)
-        q[i] += qdot[i] * dt;
+     if (wnorm < 1e-8f) {
+        // small-angle fallback to avoid division by zero:
+        // dq ≈ [1, 0.5*wx*dt, 0.5*wy*dt, 0.5*wz*dt]
+        dq[0] = 1.0f;
+        dq[1] = 0.5f * wx * dt;
+        dq[2] = 0.5f * wy * dt;
+        dq[3] = 0.5f * wz * dt;
+    } else {
+        float half_theta = 0.5f * wnorm * dt;
+        float s = sinf(half_theta);
+        float c = cosf(half_theta);
+
+        // unit axis u = w / ||w||
+        float ux = wx / wnorm;
+        float uy = wy / wnorm;
+        float uz = wz / wnorm;
+
+        // dq = [cos(theta/2), u*sin(theta/2)]
+        dq[0] = c;
+        dq[1] = ux * s;
+        dq[2] = uy * s;
+        dq[3] = uz * s;
+    }
+    // q <- q ⊗ dq  (Right multiply: consistent with qdot = 0.5*q⊗w)
+    float q_new[4];
+    quat_mul(q, dq, q_new);
+
+    q[0]=q_new[0]; q[1]=q_new[1]; q[2]=q_new[2]; q[3]=q_new[3];
 
     // normalize เพื่อไม่ให้ drift
     quat_normalize(q);
