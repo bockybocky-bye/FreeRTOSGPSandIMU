@@ -61,8 +61,8 @@ static float magAdjX = 1.0f, magAdjY = 1.0f, magAdjZ = 1.0f;
 // 16-bit sensitivity 
 static const float MAG_UT_PER_LSB = 0.15f;  // 16-bit: 0.15 µT/LSB (AK8963)
 
-static float rpZeroRollDeg  = -0.987f;
-static float rpZeroPitchDeg = -0.800f;
+static float rpZeroRollDeg  = 0.0f;
+static float rpZeroPitchDeg = 0.0f;
 
 
 // ===================== Magneto 1.2 calibration params =====================
