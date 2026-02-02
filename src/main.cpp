@@ -189,7 +189,7 @@ static void task_fusion(void*) {
       // ---------------------------------------------------------
       // 1. Prediction (ทำทุกรอบ! ห้ามหยุด เพื่อความลื่นไหล)
       // ---------------------------------------------------------
-      float gin[3] = {m.gx, m.gy, -m.gz};
+      float gin[3] = {m.gx, m.gy, m.gz};
       float ain[3] = {m.ax, m.ay, m.az};
       eskf15_predict(&ekf, gin, ain, m.dt);
       // ---------------------------------------------------------
@@ -212,7 +212,7 @@ static void task_fusion(void*) {
         // --- 3.1 Heading ---
         float mag_yaw = atan2f(m.my, m.mx); 
 
-        mag_yaw = -mag_yaw;
+        mag_yaw = mag_yaw;
 
         // (Optional: Tilt Compensation ถ้าอนาคตอยากแม่นขึ้น ให้แทรกตรงนี้)
         

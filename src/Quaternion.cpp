@@ -158,3 +158,21 @@ void quat_to_euler(const float q[4], float *roll, float *pitch, float *yaw)
     float cosy = 1 - 2*(y*y + z*z);
     *yaw = atan2f(siny, cosy);
 }
+
+void quat_to_rp_from_gravity(const float q[4], float* roll, float* pitch)
+{
+  float Rnb[3][3];
+  quat_to_R(q, Rnb);
+
+  // g_n = [0,0,-1] (เอาเป็น unit ก็พอ)
+  // g_b = Rnb^T * g_n => g_b[i] = sum_j Rnb[j][i]*g_n[j] = -Rnb[2][i]
+  float gx = -Rnb[2][0];
+  float gy = -Rnb[2][1];
+  float gz = -Rnb[2][2];
+
+  // roll = atan2(gy, gz)
+  *roll  = atan2f(gy, gz);
+
+  // pitch = atan2(-gx, sqrt(gy^2+gz^2))
+  *pitch = atan2f(-gx, sqrtf(gy*gy + gz*gz));
+}
