@@ -70,4 +70,6 @@ void quat_correct(float q[4], const float dtheta[3]);
  */
 void quat_to_euler(const float q[4], float *roll, float *pitch, float *yaw);
 
+void quat_to_rp_from_gravity(const float q[4], float* roll, float* pitch);
+
 #endif // QUATERNION_H
