@@ -186,18 +186,50 @@ static void task_fusion(void*) {
       s.pos_E = s.pos_N = s.pos_U = 0;
     }
     else { // MODE_EKF
+      // ---------------------------------------------------------
+      // 1. Prediction (ทำทุกรอบ! ห้ามหยุด เพื่อความลื่นไหล)
+      // ---------------------------------------------------------
       float gin[3] = {m.gx, m.gy, m.gz};
       float ain[3] = {m.ax, m.ay, m.az};
       eskf15_predict(&ekf, gin, ain, m.dt);
+      // ---------------------------------------------------------
+      // 2. GPS Update (ทำเฉพาะเมื่อมี "ข้อมูลใหม่")
+      // ---------------------------------------------------------
+      // (เช่น GPS มา 5Hz = 200ms)
 
       if (g.fix_valid && g.origin_set) {
         float pos[3] = {g.E_m, g.N_m, g.U_m};
         eskf15_update_gps_pos(&ekf, pos, 2.0f, 10.0f);
       }
 
-      // ต้องมั่นใจว่ามีฟังก์ชันนี้จริงใน eskf15.h/cpp
-      eskf15_update_height_constraint(&ekf, 0.0f, 0.1f);
+      // ---------------------------------------------------------
+      // 3. Heading & Height Constraint (ทำเป็นจังหวะ เช่น 10Hz)
+      // ---------------------------------------------------------
+      static uint32_t t_last_correction = 0;
+      if (millis() - t_last_correction >= 100) { // 100ms = 10Hz
+        t_last_correction = millis();
 
+        // --- 3.1 Heading ---
+        float mag_yaw = atan2f(m.my, m.mx); 
+        
+        // (Optional: Tilt Compensation ถ้าอนาคตอยากแม่นขึ้น ให้แทรกตรงนี้)
+        
+        mag_yaw += (DECLINATION_DEG * 0.0174533f);
+
+        // Wrap angle
+        if (mag_yaw > 3.14159265f)  mag_yaw -= 6.2831853f;
+        if (mag_yaw < -3.14159265f) mag_yaw += 6.2831853f;
+
+        // สั่งแก้ Yaw: สังเกตว่าผมแยก loop ออกมา ไม่ทำถี่เกินไป
+        eskf15_update_heading(&ekf, mag_yaw, 0.5f); // เพิ่ม sigma เป็น 0.5 เผื่อเรือโคลง
+
+        // --- 3.2 Height ---
+        // ล็อกความสูงไว้ที่ 0 เสมอ (สำหรับเรือ)
+        eskf15_update_height_constraint(&ekf, 0.0f, 0.2f);
+      }
+      // ---------------------------------------------------------
+      // 4. Output State
+      // ---------------------------------------------------------
       float r,p,y;
       quat_to_euler(ekf.q, &r, &p, &y);
       s.roll_deg  = r * 57.2957f;
