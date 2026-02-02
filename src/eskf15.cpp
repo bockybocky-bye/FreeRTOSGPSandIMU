@@ -523,7 +523,7 @@ void eskf15_update_heading(eskf15_t* s, float meas_yaw_rad, float sigma_yaw) {
     // ถ้าไม่มีให้เขียนเพิ่ม หรือแปลงเอาเองตรงนี้
     // สูตรแปลง Quat -> Yaw (Z-rotation) แบบคร่าวๆ
     float q0=s->q[0], q1=s->q[1], q2=s->q[2], q3=s->q[3];
-    curr_yaw = atan2f(2.0f*(q0*q3 + q1*q2), 1.0f - 2.0f*(q2*q2 + q3*q3));
+    curr_yaw = atan2f(2.0f*(q0*q3 + q1*q2), 1.0f - 2.0f*(q2*q2 + q3*q3)); // atan2f(siny, cosy)
 
     // State Index: 8 (dTheta Z - Yaw Error)
     // สำหรับเรือที่โคลงไม่แรงมาก การแก้ Error Z (Index 8) ถือว่าใกล้เคียงกับการแก้ Global Yaw

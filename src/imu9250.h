@@ -68,5 +68,19 @@ void imu9250_get_rp_zero(float *roll_zero_deg, float *pitch_zero_deg);
 
 bool imu9250_mag_was_updated(void);
 
+typedef struct {
+  // เลือกว่าจะเอาแกนไหนของ SENSOR ไปเป็นแกน X/Y/Z ของ BODY
+  // idx: 0=X, 1=Y, 2=Z
+  uint8_t ix, iy, iz;
+
+  // เครื่องหมายของแกน BODY (+1 หรือ -1)
+  int8_t sx, sy, sz;
+} axis_map3_t;
+
+void imu9250_set_axis_map(axis_map3_t m);
+void imu9250_get_axis_map(axis_map3_t *m);
+
+static inline void apply_axis_map3(float *x, float *y, float *z);
+
 
 #endif // IMU9250_H
