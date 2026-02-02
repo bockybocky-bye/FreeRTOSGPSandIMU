@@ -420,6 +420,9 @@ bool imu9250_read(Imu9250Data &out)
     computeAngles(out);   // จะคำนวณ roll/pitch/yaw_deg ให้
     }
     */
+    apply_axis_map3(&out.ax, &out.ay, &out.az);
+    apply_axis_map3(&out.gx, &out.gy, &out.gz);
+    apply_axis_map3(&out.mx, &out.my, &out.mz);  
     g_lastData = out;
 
     return g_lastMagUpdated;
@@ -705,4 +708,17 @@ void imu9250_get_rp_zero(float *roll_zero_deg, float *pitch_zero_deg)
 bool imu9250_mag_was_updated(void)
 {
     return g_lastMagUpdated;
+}
+static axis_map3_t g_map = { 0,1,2, +1,+1,+1 }; // default = identity
+
+void imu9250_set_axis_map(axis_map3_t m){ g_map = m; }
+void imu9250_get_axis_map(axis_map3_t *m){ if(m) *m = g_map; }
+
+static inline void apply_axis_map3(float *x, float *y, float *z)
+{
+  float s[3] = {*x, *y, *z};
+  float bx = (float)g_map.sx * s[g_map.ix];
+  float by = (float)g_map.sy * s[g_map.iy];
+  float bz = (float)g_map.sz * s[g_map.iz];
+  *x = bx; *y = by; *z = bz;
 }
