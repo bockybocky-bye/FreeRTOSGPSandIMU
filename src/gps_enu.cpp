@@ -174,7 +174,11 @@ bool gps_enu_update(gps_enu_ctx_t* ctx)
   }
 
   // 2) update fields
-  ctx->updated = gps->location.isUpdated();
+  bool pos_upd = gps->location.isUpdated();
+  bool spd_upd = gps->speed.isUpdated();
+  bool crs_upd = gps->course.isUpdated();
+  ctx->updated = pos_upd || spd_upd || crs_upd;
+  
   ctx->fix_valid = gps->location.isValid();
 
   if (!ctx->updated) return false; // ไม่มีตำแหน่งใหม่ในรอบนี้
@@ -204,6 +208,7 @@ bool gps_enu_update(gps_enu_ctx_t* ctx)
   }
 
   // 4) ENU (only if origin already set)
+  // ส่วนคำนวณตำแหน่ง (Position)
   if (ctx->origin_set) {
     float N, E, D;
     // เลือก h_ref: แนะนำใช้ alt0 ของ origin (ง่ายสุด และทำให้ U = alt - alt0)
@@ -220,6 +225,24 @@ bool gps_enu_update(gps_enu_ctx_t* ctx)
 
     // ถ้ายังอยากใช้ ENU ด้วย: U = -D
     ctx->U_m = -D;
+  }
+  
+  // 2. ส่วนคำนวณความเร็ว (Velocity) - **เพิ่มตรงนี้ครับ**
+  // ---------------------------------------------------------
+  float raw_vE = 0.0f;
+  float raw_vN = 0.0f;
+
+  // เรียกฟังก์ชันที่คุณเขียนมา เพื่อดึง vE, vN จาก GPS
+  if (gps_enu_get_vel_en(ctx, &raw_vE, &raw_vN)) {
+      
+      // --- ถ้ายังไม่ทำ Lever Arm ให้เก็บค่าตรงๆ ไปก่อน ---
+      ctx->vel_E_mps = raw_vE; // เข้าแกน X (East)
+      ctx->vel_N_mps = raw_vN; // เข้าแกน Y (North)
+      ctx->vel_U_mps = 0.0f;   // ปกติเรือวิ่งผิวน้ำ แกน Z velocity ถือเป็น 0 ไปเลยก็ได้เพื่อลด Noise
+  }
+  // ---------------------------------------------------------
+  else {
+    ctx->vel_E_mps = ctx->vel_N_mps = ctx->vel_U_mps = NAN;  // ทำ marker ว่า vel ใช้ไม่ได้
   }
 
   return true;
