@@ -91,6 +91,8 @@ static const float DECLINATION_DEG = -0.6509f;
 static const float ACC_BX = 0.631598f, ACC_BY = 0.328748f, ACC_BZ = -1.523107f;
 static const float ACC_SX = 1.002661f, ACC_SY = 1.003251f, ACC_SZ = 0.987523f;
 
+
+
 // ===================== TASK: IMU =====================
 static void task_imu(void*) {
   Imu9250Data imu;
@@ -215,12 +217,15 @@ static void task_fusion(void*) {
         mag_yaw = mag_yaw;
 
         // (Optional: Tilt Compensation ถ้าอนาคตอยากแม่นขึ้น ให้แทรกตรงนี้)
-        
         mag_yaw += (DECLINATION_DEG * 0.0174533f);
+        // 3. ใส่ Offset (สมมติ: หันเหนือแล้วอ่านได้ 0 เราอยากได้ 90 ก็บวก 90)
+        // ** คุณต้องทดลองค่าตรงนี้เอง หน้างาน **
+        float yaw_offset = M_PI_2; 
+        mag_yaw = mag_yaw + yaw_offset;
 
         // Wrap angle
-        if (mag_yaw > 3.14159265f)  mag_yaw -= 6.2831853f;
-        if (mag_yaw < -3.14159265f) mag_yaw += 6.2831853f;
+        if (mag_yaw > M_PI)  mag_yaw -= 2*M_PI;
+        if (mag_yaw < -M_PI) mag_yaw += 2*M_PI;
 
         // สั่งแก้ Yaw: สังเกตว่าผมแยก loop ออกมา ไม่ทำถี่เกินไป
         eskf15_update_heading(&ekf, mag_yaw, 0.5f); // เพิ่ม sigma เป็น 0.5 เผื่อเรือโคลง
@@ -235,7 +240,7 @@ static void task_fusion(void*) {
       float r,p,y;
       quat_to_euler(ekf.q, &r, &p, &y);
       s.roll_deg  = r * 57.2957f;
-      s.pitch_deg = p * 57.2957f;
+      s.pitch_deg = -p * 57.2957f;
       s.yaw_deg   = y * 57.2957f;
       if (s.yaw_deg < 0) s.yaw_deg += 360.0f;
 
@@ -261,7 +266,7 @@ static void task_logger(void*) {
   for (;;) {
     if (qState && xQueuePeek(qState, &s, 0) == pdTRUE) {
       if (s.mode == MODE_RAW) {
-        ESP_LOGI(TAG_LOG, "RAW | Az: %.2f | Gz: %.3f", s.az, s.gz);
+        ESP_LOGI(TAG_LOG, "RAW | Ax: %.2f| Ay: %.2f| Az: %.2f | Gx: %.3f| Gy: %.3f| Gz: %.3f", s.ax, s.ay, s.az, s.gx, s.gy, s.gz);
       } else if (s.mode == MODE_AHRS) {
         ESP_LOGI(TAG_LOG, "[AHRS] RPY: %5.1f, %5.1f, %5.1f", s.roll_deg, s.pitch_deg, s.yaw_deg);
       } else {
