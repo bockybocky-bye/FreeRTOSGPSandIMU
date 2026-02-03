@@ -41,6 +41,8 @@ typedef struct gps_enu_ctx_t {
   // ENU
   float E_m, N_m, U_m;
   float D_m;   // Down (NED), meters
+  
+  float vel_E_mps, vel_N_mps, vel_U_mps;
 
 } gps_enu_ctx_t;
 

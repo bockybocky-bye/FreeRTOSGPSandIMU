@@ -416,6 +416,9 @@ int eskf15_update_gps_pos(eskf15_t* s, const float gps_p_enu[3],
   return eskf_update_linear3(s, gps_p_enu, 1, sigma_xy, sigma_z);
 }
 
+
+// sigma_vxy ~ 0.2–0.5 m/s (ขึ้นกับ GPS คุณ)
+//sigma_vz ใหญ่ ๆ เช่น 3–10 m/s ถ้ายังไม่มี vU จริง (เพื่อ “แทบไม่บังคับแกน U”)
 int eskf15_update_gps_vel(eskf15_t* s, const float gps_v_enu[3],
                           float sigma_vxy, float sigma_vz)
 {

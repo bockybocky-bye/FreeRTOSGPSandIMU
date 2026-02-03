@@ -42,6 +42,7 @@ typedef struct {
   uint32_t seq;
   uint8_t fix_valid, origin_set;
   float E_m, N_m, U_m;
+  float E_v, N_v, U_v;
 } gps_msg_t;
 
 typedef enum {
@@ -135,7 +136,7 @@ static void task_gps(void*) {
       if (cmd == CMD_SET_ORIGIN) gps_enu_set_origin_from_last_fix(&gps);
       else if (cmd == CMD_CLEAR_ORIGIN) gps_enu_clear_origin(&gps);
       else if (cmd == MODE_SET_AHRS) current_mode = MODE_AHRS;
-      else if (cmd == MODE_SET_EKF) { current_mode = MODE_EKF; eskf15_init(&ekf); }
+      else if (cmd == MODE_SET_EKF) { current_mode = MODE_EKF; }
       else if (cmd == MODE_SET_RAW) current_mode = MODE_RAW;
 
       ESP_LOGW(TAG_GPS, "Command processed: %d", (int)cmd);
@@ -147,6 +148,12 @@ static void task_gps(void*) {
       g.fix_valid  = gps.fix_valid ? 1 : 0;
       g.origin_set = gps.origin_set ? 1 : 0;
       g.E_m = gps.E_m; g.N_m = gps.N_m; g.U_m = gps.U_m;
+      
+      // ---- NEW: velocity ----
+      g.E_v = gps.vel_E_mps;
+      g.N_v = gps.vel_N_mps;
+      g.U_v = gps.vel_U_mps;          // ยังไม่มี vU จาก SOG/COG ก็ใส่ 0 ไปก่อน
+
       if (qGps) xQueueOverwrite(qGps, &g);
     }
 
@@ -159,15 +166,27 @@ static void task_fusion(void*) {
   imu_msg_t m{};
   gps_msg_t g{}; // snapshot gps ล่าสุด (peek)
 
+  static uint32_t last_gps_seq_used = 0;
+
   ahrs_init(&ahrs, 6.2f, 0.02f);
 
-  eskf15_init(&ekf);
-  eskf15_set_process_noise(&ekf, 0.2f, 0.02f, 0.001f, 0.001f);
+  static FusionMode prev_mode = MODE_AHRS;
+
+  FusionMode mode = current_mode;
+  if (mode != prev_mode) {
+    if (mode == MODE_EKF) {
+      eskf15_init(&ekf);
+      eskf15_set_process_noise(&ekf, 0.2f, 0.02f, 0.001f, 0.001f);
+      last_gps_seq_used = 0; // กัน seq เก่าค้าง
+    }
+    prev_mode = mode;
+  }
 
   for (;;) {
     if (!qImu || xQueueReceive(qImu, &m, portMAX_DELAY) != pdTRUE) continue;
 
-    if (qGps) xQueuePeek(qGps, &g, 0); // ใช้ peek ให้เป็น mailbox
+    bool hasGps = false;
+    if (qGps && xQueuePeek(qGps, &g, 0) == pdTRUE) hasGps = true;
 
     FusionMode mode = current_mode;
 
@@ -175,8 +194,8 @@ static void task_fusion(void*) {
     s.mode = (uint8_t)mode;
     s.ax = m.ax; s.ay = m.ay; s.az = m.az;
     s.gx = m.gx; s.gy = m.gy; s.gz = m.gz;
-    s.gps_fix = g.fix_valid;
-    s.gps_origin = g.origin_set;
+    s.gps_fix    = hasGps ? g.fix_valid  : 0;
+    s.gps_origin = hasGps ? g.origin_set : 0;
 
     if (mode == MODE_RAW) {
       s.roll_deg = s.pitch_deg = s.yaw_deg = 0;
@@ -199,9 +218,23 @@ static void task_fusion(void*) {
       // ---------------------------------------------------------
       // (เช่น GPS มา 5Hz = 200ms)
 
-      if (g.fix_valid && g.origin_set) {
+      if (hasGps && g.fix_valid && g.origin_set && (g.seq != last_gps_seq_used)) {
+        last_gps_seq_used = g.seq;
+
         float pos[3] = {g.E_m, g.N_m, g.U_m};
         eskf15_update_gps_pos(&ekf, pos, 2.0f, 10.0f);
+
+          // ---- NEW: vel update ----
+        if (!isnan(g.E_v) && !isnan(g.N_v)) {
+          float vel[3] = {g.E_v, g.N_v, g.U_v};
+
+          // กัน course เด้งตอนวิ่งช้า
+          float v2 = g.E_v*g.E_v + g.N_v*g.N_v;
+          if (v2 > 0.25f) { // v > 0.5 m/s
+            // ถ้าไม่มี vU จริง แนะนำให้ sigma_vz ใหญ่ ๆ
+            eskf15_update_gps_vel(&ekf, vel, 0.3f, 5.0f);
+          }
+        }
       }
 
       // ---------------------------------------------------------
@@ -247,6 +280,10 @@ static void task_fusion(void*) {
       s.pos_E = ekf.p[0];
       s.pos_N = ekf.p[1];
       s.pos_U = ekf.p[2];
+
+      s.vel_E = ekf.v[0];
+      s.vel_N = ekf.v[1];
+      s.vel_U = ekf.v[2];
 
       s.bgx = ekf.bg[0]; s.bgy = ekf.bg[1]; s.bgz = ekf.bg[2];
       s.bax = ekf.ba[0]; s.bay = ekf.ba[1]; s.baz = ekf.ba[2];
