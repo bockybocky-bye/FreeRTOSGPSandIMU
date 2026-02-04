@@ -275,10 +275,23 @@ bool gps_enu_get_vel_en(const gps_enu_ctx_t* ctx, float* vE, float* vN)
 
   TinyGPSPlus* gps = (TinyGPSPlus*)ctx->gps;
 
-  if (!gps->speed.isValid() || !gps->course.isValid()) return false;
+  // 1. เช็คแค่ Speed ก่อน (Course เดี๋ยวค่อยดู)
+  if (!gps->speed.isValid()) return false;
 
   float v = gps->speed.mps();
-  float course_deg = gps->course.deg();         // 0..360 from North, clockwise
+
+  // 2. [Logic ใหม่] ถ้าความเร็วต่ำมากๆ (เรือจอด) ให้บังคับเป็น 0 เลย
+  // ไม่ต้องสนใจ Course (เพราะตอนจอด Course มันจะเพี้ยน หรือ Invalid)
+  if (v < 0.15f) { // ตัดที่ 15 cm/s
+      *vN = 0.0f;
+      *vE = 0.0f;
+      return true; // คืนค่า True เพื่อบอก EKF ว่า "ฉันหยุดนิ่งนะ" (Zero Update)
+  }
+
+  // 3. ถ้าเรือวิ่งเร็วพอ ค่อยบังคับว่าต้องมี Course
+  if (!gps->course.isValid()) return false;
+
+  float course_deg = gps->course.deg();
   float course_rad = course_deg * (float)M_PI / 180.0f;
 
   // N = v*cos(course), E = v*sin(course)

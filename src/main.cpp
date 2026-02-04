@@ -64,7 +64,9 @@ typedef struct {
   float vel_E, vel_N, vel_U;
   // Linear Acceleration (ร่างกายหุ่นยนต์ขยับจริง ไม่รวมแรงดึงดูดโลก)
   float acc_X, acc_Y, acc_Z;
-
+// --- RAW GPS Data (ค่าดิบเอาไว้เทียบดู) ---
+  float gps_E, gps_N, gps_U;    // ตำแหน่งดิบ
+  float gps_vE, gps_vN, gps_vU; // ความเร็วดิบ
 
   float ax, ay, az, gx, gy, gz;
   float bgx, bgy, bgz;
@@ -285,6 +287,15 @@ static void task_fusion(void*) {
       s.vel_N = ekf.v[1];
       s.vel_U = ekf.v[2];
 
+      // --- [NEW] ฝากค่า GPS ไปโชว์ด้วย ---
+      if (hasGps) {
+          s.gps_E = g.E_m;  s.gps_N = g.N_m;  s.gps_U = g.U_m;
+          s.gps_vE = g.E_v; s.gps_vN = g.N_v; s.gps_vU = g.U_v;
+      } else {
+          s.gps_E = s.gps_N = s.gps_U = 0.0f;
+          s.gps_vE = s.gps_vN = s.gps_vU = 0.0f;
+      }
+
       s.bgx = ekf.bg[0]; s.bgy = ekf.bg[1]; s.bgz = ekf.bg[2];
       s.bax = ekf.ba[0]; s.bay = ekf.ba[1]; s.baz = ekf.ba[2];
     }
@@ -296,26 +307,41 @@ static void task_fusion(void*) {
 // ===================== TASK: LOGGER =====================
 static void task_logger(void*) {
   TickType_t lastWake = xTaskGetTickCount();
-  const TickType_t period = pdMS_TO_TICKS(1000 / LOG_HZ);
+  const TickType_t period = pdMS_TO_TICKS(1000 / LOG_HZ); // 10Hz
 
   state_msg_t s{};
 
   for (;;) {
     if (qState && xQueuePeek(qState, &s, 0) == pdTRUE) {
+      
       if (s.mode == MODE_RAW) {
-        ESP_LOGI(TAG_LOG, "RAW | Ax: %.2f| Ay: %.2f| Az: %.2f | Gx: %.3f| Gy: %.3f| Gz: %.3f", s.ax, s.ay, s.az, s.gx, s.gy, s.gz);
-      } else if (s.mode == MODE_AHRS) {
-        ESP_LOGI(TAG_LOG, "[AHRS] RPY: %5.1f, %5.1f, %5.1f", s.roll_deg, s.pitch_deg, s.yaw_deg);
-      } else {
-        ESP_LOGI(TAG_LOG, "[EKF][%s] RPY:%4.0f %4.0f %4.0f | E:%.1f N:%.1f",
-                 s.gps_fix ? "FIX" : "NOFIX",
-                 s.roll_deg, s.pitch_deg, s.yaw_deg,
-                 s.pos_E, s.pos_N);
+        // โหมดดู Sensor ดิบ
+        ESP_LOGI(TAG_LOG, "RAW | Ax:%.2f Ay:%.2f Az:%.2f | Gx:%.2f Gy:%.2f Gz:%.2f", 
+                 s.ax, s.ay, s.az, s.gx, s.gy, s.gz);
+      } 
+      else if (s.mode == MODE_AHRS) {
+        // โหมดดูมุม (Compass)
+        ESP_LOGI(TAG_LOG, "AHRS | RPY: %5.1f, %5.1f, %5.1f | Fix:%d Org:%d", 
+                 s.roll_deg, s.pitch_deg, s.yaw_deg, s.gps_fix, s.gps_origin);
+      } 
+      else { 
+        // MODE_EKF : แสดงผลเทียบกันชัดๆ
+        // Fix:0/1 = มีสัญญาณไหม, Org:0/1 = Set Origin หรือยัง
+        // P_EKF vs P_GPS = เทียบตำแหน่ง
+        // V_EKF vs V_GPS = เทียบความเร็ว (สำคัญมากสำหรับดูการ Drift)
+        
+        ESP_LOGI(TAG_LOG, 
+          "EKF | Fix:%d Org:%d | RPY:%4.0f %4.0f %4.0f | Pos(E,N): %.1f, %.1f (GPS: %.1f, %.1f) | Vel(E,N): %.2f, %.2f (GPS: %.2f, %.2f)",
+          s.gps_fix, s.gps_origin,
+          s.roll_deg, s.pitch_deg, s.yaw_deg,
+          s.pos_E, s.pos_N,       // EKF Pos
+          s.gps_E, s.gps_N,       // GPS Pos
+          s.vel_E, s.vel_N,       // EKF Vel
+          s.gps_vE, s.gps_vN      // GPS Vel (ต้องไม่เป็น NaN และต้องเป็น 0.00 เวลาจอด)
+        );
       }
-    } else {
-      ESP_LOGI(TAG_LOG, "waiting qState...");
-    }
-
+    } 
+    
     vTaskDelayUntil(&lastWake, period);
   }
 }

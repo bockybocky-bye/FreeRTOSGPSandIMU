@@ -121,6 +121,10 @@ void eskf15_set_pos_vel(eskf15_t* s, const float p_enu[3], const float v_enu[3])
 // ============================================================
 void eskf15_predict(eskf15_t* s, const float gyro[3], const float acc[3], float dt){
   if (!s || !gyro || !acc) return;
+  // [Safety Check] ถ้า Quaternion เป็น 0 (ลืม init) ให้ reset ใหม่เลย
+  if (sqr(s->q[0]) + sqr(s->q[1]) + sqr(s->q[2]) + sqr(s->q[3]) < 1e-6f) {
+      s->q[0] = 1.0f; s->q[1] = 0.0f; s->q[2] = 0.0f; s->q[3] = 0.0f;
+  }
   // ป้องกัน dt น้อยเกินไปจนคำนวณ matrix ไม่ได้ หรือ มากเกินไป
   if (!(dt > 1e-6f) || !isfinite(dt)) return;
   if (dt > 0.05f) dt = 0.05f; 
@@ -433,18 +437,15 @@ int eskf15_update_gps_vel(eskf15_t* s, const float gps_v_enu[3],
 static int eskf_update_scalar(eskf15_t* s, int state_idx, float measurement, float prediction, float sigma_meas) {
     if (!s) return 0;
     
-    // 1. Calculate HPH' + R
-    // H is [0...1...0] at state_idx
-    // So HPH' is simply P[state_idx][state_idx]
+    // 1. Calculate S = H P H^T + R
     float Pxx = s->P[state_idx][state_idx];
     float R = sigma_meas * sigma_meas;
     float S = Pxx + R;
     
-    if (fabsf(S) < 1e-9f) return 0; // Prevent div by zero
+    if (S < 1e-9f) return 0; // Prevent div by zero
     float invS = 1.0f / S;
     
-    // 2. Calculate Kalman Gain K = PH' * invS
-    // PH' is simply the column P[:][state_idx]
+    // 2. Calculate Kalman Gain K = P H^T * invS
     float K[15];
     for(int i=0; i<15; i++) {
         K[i] = s->P[i][state_idx] * invS;
@@ -463,21 +464,20 @@ static int eskf_update_scalar(eskf15_t* s, int state_idx, float measurement, flo
     for(int i=0; i<15; i++) dx[i] = K[i] * residual;
     
     // 4. Update Covariance P = (I - KH) P
-    // Optimized: P[i][j] -= K[i] * P[state_idx][j]
-    // Note: This is the simple form, usually sufficient for scalar updates.
-    // If you need Joseph form stability for scalar, it costs more CPU.
-    // For ESP32/Boat, this standard form is usually OK.
     
+    // [CRITICAL FIX] ต้องเก็บค่าแถว P[state_idx] (ซึ่งคือ HP) ไว้ในตัวแปรชั่วคราวก่อน
+    // ไม่งั้นถ้าเราแก้ P ในลูป ค่าที่เอามาคูณจะเพี้ยน
+    float HP_row[15];
+    for(int j=0; j<15; j++) HP_row[j] = s->P[state_idx][j];
+
     for(int i=0; i<15; i++) {
-        // Cache P[state_idx][j] to avoid repeated lookups if compiler doesn't optimize
-        float P_idx_j_val = s->P[state_idx][i]; // P is symmetric P[state_idx][i] == P[i][state_idx]
         for(int j=0; j<15; j++) {
-             // We use P[state_idx][j] because (H P) row is the state_idx row of P
-             s->P[i][j] -= K[i] * s->P[state_idx][j]; 
+             // ใช้ค่าจาก HP_row ที่เก็บไว้ แทนที่จะอ่านจาก s->P โดยตรง
+             s->P[i][j] -= K[i] * HP_row[j]; 
         }
     }
     
-    // Force Symmetry (Optional but good for stability)
+    // Force Symmetry (สำคัญมากสำหรับ EKF)
     for(int i=0; i<15; i++) {
         for(int j=i+1; j<15; j++) {
             float avg = 0.5f * (s->P[i][j] + s->P[j][i]);
@@ -496,9 +496,6 @@ static int eskf_update_scalar(eskf15_t* s, int state_idx, float measurement, flo
 
     s->bg[0]+=dx[9];  s->bg[1]+=dx[10]; s->bg[2]+=dx[11];
     s->ba[0]+=dx[12]; s->ba[1]+=dx[13]; s->ba[2]+=dx[14];
-    
-    // Note: We skip the G projection step here to save speed, 
-    // assuming dtheta is small enough that G approx I.
     
     return 1;
 }
