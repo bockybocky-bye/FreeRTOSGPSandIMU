@@ -121,6 +121,10 @@ void eskf15_set_pos_vel(eskf15_t* s, const float p_enu[3], const float v_enu[3])
 // ============================================================
 void eskf15_predict(eskf15_t* s, const float gyro[3], const float acc[3], float dt){
   if (!s || !gyro || !acc) return;
+  // [Safety Check] ถ้า Quaternion เป็น 0 (ลืม init) ให้ reset ใหม่เลย
+  if (sqr(s->q[0]) + sqr(s->q[1]) + sqr(s->q[2]) + sqr(s->q[3]) < 1e-6f) {
+      s->q[0] = 1.0f; s->q[1] = 0.0f; s->q[2] = 0.0f; s->q[3] = 0.0f;
+  }
   // ป้องกัน dt น้อยเกินไปจนคำนวณ matrix ไม่ได้ หรือ มากเกินไป
   if (!(dt > 1e-6f) || !isfinite(dt)) return;
   if (dt > 0.05f) dt = 0.05f; 
