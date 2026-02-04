@@ -17,6 +17,7 @@
 // ===================== TAGS & CONFIG =====================
 static const char* TAG_GPS  = "gps";
 static const char* TAG_LOG  = "logger";
+static const char* TAG_FUS  = "fusion";
 
 static const int SDA_PIN = 21;
 static const int SCL_PIN = 22;
@@ -177,9 +178,34 @@ static void task_fusion(void*) {
   FusionMode mode = current_mode;
   if (mode != prev_mode) {
     if (mode == MODE_EKF) {
+
+      ESP_LOGI(TAG_FUS, "Waiting for IMU to align Yaw with ENU...");
+  
+      if (xQueueReceive(qImu, &m, portMAX_DELAY) == pdTRUE) {
+      
+      // 1. Calc Raw Magnetic Yaw
+      float mag_yaw = atan2f(m.my, m.mx);
+
+      // 2. Convert to ENU (East=0, North=90)
+      //    Logic: Raw Mag + Declination + 90_deg_offset
+      float init_yaw_enu = mag_yaw + (DECLINATION_DEG * 0.0174533f) + M_PI_2;
+
+      // 3. Init EKF & Set Noise
       eskf15_init(&ekf);
       eskf15_set_process_noise(&ekf, 0.2f, 0.02f, 0.001f, 0.001f);
-      last_gps_seq_used = 0; // กัน seq เก่าค้าง
+
+      // 4. Force Quaternion to init_yaw_enu
+      float cy = cosf(init_yaw_enu * 0.5f);
+      float sy = sinf(init_yaw_enu * 0.5f);
+      ekf.q[0] = cy;   
+      ekf.q[1] = 0.0f; 
+      ekf.q[2] = 0.0f; 
+      ekf.q[3] = sy;   
+
+      ESP_LOGW(TAG_FUS, ">>> ENU STARTED! Yaw: %.2f deg (East=0, North=90)", init_yaw_enu * 57.2957f);
+  }
+      
+      
     }
     prev_mode = mode;
   }
@@ -191,6 +217,30 @@ static void task_fusion(void*) {
     if (qGps && xQueuePeek(qGps, &g, 0) == pdTRUE) hasGps = true;
 
     FusionMode mode = current_mode;
+
+    // --- Mode Change Logic (Re-Align Yaw) ---
+    if (mode != prev_mode) {
+      if (mode == MODE_EKF) {
+        eskf15_init(&ekf);
+
+        // คำนวณทิศปัจจุบัน (เหมือนตอน Start)
+        float curr_yaw = atan2f(m.my, m.mx);
+        curr_yaw += (DECLINATION_DEG * 0.0174533f) + M_PI_2;
+
+        // Force Set Quaternion
+        ekf.q[0] = cosf(curr_yaw * 0.5f);
+        ekf.q[1] = 0.0f;
+        ekf.q[2] = 0.0f;
+        ekf.q[3] = sinf(curr_yaw * 0.5f);
+
+        // Set Noise (สำคัญมาก! ห้ามลืม)
+        eskf15_set_process_noise(&ekf, 0.2f, 0.02f, 0.001f, 0.001f);
+        last_gps_seq_used = 0;
+
+        ESP_LOGI(TAG_FUS, "Re-Align ENU Yaw: %.2f", curr_yaw * 57.2957f);
+      }
+      prev_mode = mode;
+    }
 
     state_msg_t s{};
     s.mode = (uint8_t)mode;
@@ -223,19 +273,41 @@ static void task_fusion(void*) {
       if (hasGps && g.fix_valid && g.origin_set && (g.seq != last_gps_seq_used)) {
         last_gps_seq_used = g.seq;
 
-        float pos[3] = {g.E_m, g.N_m, g.U_m};
-        eskf15_update_gps_pos(&ekf, pos, 2.0f, 10.0f);
-
-          // ---- NEW: vel update ----
+        // คำนวณความเร็วรวมจาก GPS
+        float v2 = 0.0f;
         if (!isnan(g.E_v) && !isnan(g.N_v)) {
-          float vel[3] = {g.E_v, g.N_v, g.U_v};
+            v2 = g.E_v*g.E_v + g.N_v*g.N_v;
+        }
 
-          // กัน course เด้งตอนวิ่งช้า
-          float v2 = g.E_v*g.E_v + g.N_v*g.N_v;
-          if (v2 > 0.25f) { // v > 0.5 m/s
-            // ถ้าไม่มี vU จริง แนะนำให้ sigma_vz ใหญ่ ๆ
-            eskf15_update_gps_vel(&ekf, vel, 0.3f, 5.0f);
-          }
+        // ใช้ค่า 0.09f (คือความเร็ว 0.3 m/s)
+        // รับรองว่าแค่ "เริ่มก้าวเดิน" EKF ก็จะทำงานทันที ไม่หน่วงครับ
+        if (v2 > 0.09f) { 
+            float pos[3] = {g.E_m, g.N_m, g.U_m};
+            float vel[3] = {g.E_v, g.N_v, g.U_v};
+            
+            // เชื่อ GPS Position ปกติ (Sigma 2.0 เมตร)
+            eskf15_update_gps_pos(&ekf, pos, 2.0f, 10.0f);
+            
+            // เชื่อ GPS Velocity ปกติ
+            eskf15_update_gps_vel(&ekf, vel, 0.5f, 5.0f);
+        } 
+        // --- ถ้าช้ากว่า 1.0 m/s ถือว่า "จอดนิ่ง" (Zero Velocity) ---
+        else {
+            float zero_vel[3] = {0.0f, 0.0f, 0.0f};
+            
+            // 1. บังคับความเร็วเป็น 0 แบบโหดๆ (Sigma 0.05 คือเชื่อมากกก)
+            eskf15_update_gps_vel(&ekf, zero_vel, 0.05f, 5.0f);
+
+            // 2. ***จุดสำคัญ***: หยุด Update Position (หรือเชื่อน้อยมากๆ)
+            // เพื่อป้องกันอาการ "ไหล" (Drift) ขณะจอด
+            // วิธีทำ: ไม่เรียก update_gps_pos เลย หรือเรียกด้วย Sigma สูงๆ
+            
+            // ทางเลือก A: ไม่เรียกเลย (Pos จะนิ่งสนิท 100% เท่าเดิมเป๊ะ) <- แนะนำวิธีนี้
+            // (Comment บรรทัด update_gps_pos ทิ้งไปเลยใน block นี้)
+            
+            // ทางเลือก B: เรียกแต่เชื่อน้อยมาก (Sigma 20.0 เมตร) เผื่อ GPS ย้ายที่จริงนานๆ
+             float pos[3] = {g.E_m, g.N_m, g.U_m};
+             eskf15_update_gps_pos(&ekf, pos, 20.0f, 10.0f); 
         }
       }
 
