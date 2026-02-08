@@ -291,7 +291,7 @@ static void task_fusion(void*) {
             // เชื่อ GPS Velocity ปกติ
             eskf15_update_gps_vel(&ekf, vel, 0.5f, 5.0f);
         } 
-        // --- ถ้าช้ากว่า 1.0 m/s ถือว่า "จอดนิ่ง" (Zero Velocity) ---
+        // --- ถ้าช้ากว่า 0.3 m/s ถือว่า "จอดนิ่ง" (Zero Velocity) ---
         else {
             float zero_vel[3] = {0.0f, 0.0f, 0.0f};
             
