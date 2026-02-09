@@ -55,6 +55,8 @@ void lever_arm_centripetal_acc_b(const float omega_b[3], const mount_offset_t* r
 }
 
 // ย้าย accel ของ IMU_i ไปที่ reference (แบบง่าย ยังไม่ใส่ α×r)
+// a_center ≈ a_imu - w×(w×r)
+// w: rad/s (body frame), r: meters (body frame), a: m/s^2 (body frame)
 void lever_arm_acc_to_ref_b(const float a_i_b[3], const float omega_b[3],
                             const mount_offset_t* r_i,
                             float a_ref_b[3])
