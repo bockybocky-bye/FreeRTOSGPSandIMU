@@ -38,18 +38,22 @@ typedef enum { MODE_AHRS = 0, MODE_EKF = 1, MODE_RAW = 2 , MODE_IMU = 3} FusionM
 // ===================== STRUCTS =====================
 typedef struct {
   uint32_t seq;
-  uint64_t t_us;                 // << เพิ่ม
-  float ax, ay, az, gx, gy, gz, mx, my, mz;
-  float dt;
-} imu_msg_t;
+  uint64_t t_us;     // timestamp ณ จุดเริ่มอ่านชุดนี้
 
-typedef struct {
-  uint32_t seq;
-  uint64_t t_us;                 // << เพิ่ม
-  float ax, ay, az;
-  float gx, gy, gz;
-  float dt;
-} imu2_msg_t;
+  // IMU0 = 9250
+  float ax0, ay0, az0;
+  float gx0, gy0, gz0;
+  float mx0, my0, mz0;
+
+  // IMU1 = 6050
+  uint8_t imu1_ok;
+  float ax1, ay1, az1;
+  float gx1, gy1, gz1;
+
+  // timing
+  float dt;          // dt ของ loop นี้ (สำหรับ EKF/AHRS ถ้าจะใช้)
+  int32_t skew_us;   // t(หลังอ่าน 9250) - t(หลังอ่าน 6050) หรือจะให้เป็น 6050-9250 ก็ได้
+} imu_msg_t;
 
 typedef struct {
   uint32_t seq;
@@ -101,7 +105,6 @@ typedef struct {
 
 // ===================== GLOBALS =====================
 static QueueHandle_t qImu   = nullptr;
-static QueueHandle_t qImu2 = nullptr;   // <-- MPU6050 mailbox
 static QueueHandle_t qGps   = nullptr;
 static QueueHandle_t qCmd   = nullptr;
 static QueueHandle_t qState = nullptr;
@@ -120,62 +123,61 @@ static const float ACC_SX = 1.002661f, ACC_SY = 1.003251f, ACC_SZ = 0.987523f;
 
 
 
-// ===================== TASK: IMU0 =====================
+// ===================== TASK: IMU0 and IMU1 =====================
 static void task_imu(void*) {
-  Imu9250Data imu;
+  Imu9250Data imu0;
+  Imu6050Data imu1;
+
   uint32_t seq = 0;
   uint64_t prev_us = (uint64_t)esp_timer_get_time();
+
   TickType_t lastWake = xTaskGetTickCount();
   const TickType_t period = pdMS_TO_TICKS(1000 / IMU_HZ);
 
   for (;;) {
-    imu9250_read(imu);
+    // จุดเริ่ม “ชุดเดียวกัน”
+    uint64_t t0_us = (uint64_t)esp_timer_get_time();
 
-    uint64_t now_us = (uint64_t)esp_timer_get_time();
-    float dt = (now_us - prev_us) * 1e-6f;
-    prev_us = now_us;
+    // อ่าน 9250 ก่อน (มี mag)
+    imu9250_read(imu0);
+    uint64_t t_after_9250 = (uint64_t)esp_timer_get_time();
+
+    // อ่าน 6050 ต่อทันที
+    bool ok1 = imu6050_read(imu1);
+    uint64_t t_after_6050 = (uint64_t)esp_timer_get_time();
+
+    // dt อิงจากจุดเริ่มรอบต่อรอบ (เลือกใช้ t0_us หรือ t_after_6050 ก็ได้)
+    float dt = (t_after_6050 - prev_us) * 1e-6f;
+    prev_us = t0_us;
     if (dt <= 0.0f || dt > 0.1f) dt = 1.0f / IMU_HZ;
 
     imu_msg_t m{};
-    m.seq = ++seq;
-    m.t_us = now_us;
-    m.ax = imu.ax; m.ay = imu.ay; m.az = imu.az;
-    m.gx = imu.gx; m.gy = imu.gy; m.gz = imu.gz;
-    m.mx = imu.mx; m.my = imu.my; m.mz = imu.mz;
-    m.dt = dt;
+    m.seq  = ++seq;
+    m.t_us = t0_us;
+    m.dt   = dt;
+
+    // IMU0 = 9250
+    m.ax0 = imu0.ax; m.ay0 = imu0.ay; m.az0 = imu0.az;
+    m.gx0 = imu0.gx; m.gy0 = imu0.gy; m.gz0 = imu0.gz;
+    m.mx0 = imu0.mx; m.my0 = imu0.my; m.mz0 = imu0.mz;
+
+    // IMU1 = 6050
+    m.imu1_ok = ok1 ? 1 : 0;
+    if (ok1) {
+      m.ax1 = imu1.ax; m.ay1 = imu1.ay; m.az1 = imu1.az;
+      m.gx1 = imu1.gx; m.gy1 = imu1.gy; m.gz1 = imu1.gz;
+    } else {
+      m.ax1 = m.ay1 = m.az1 = NAN;
+      m.gx1 = m.gy1 = m.gz1 = NAN;
+    }
+
+    // skew: เวลาห่างระหว่างจบอ่าน 9250 กับจบอ่าน 6050 (บอกค่าใช้เวลาที่เพิ่มเข้ามา)
+    int64_t skew = (int64_t)t_after_6050 - (int64_t)t_after_9250;
+    if (skew >  2000000) skew =  2000000;
+    if (skew < -2000000) skew = -2000000;
+    m.skew_us = (int32_t)skew;
 
     if (qImu) xQueueOverwrite(qImu, &m);
-
-    vTaskDelayUntil(&lastWake, period);
-  }
-}
-
-// ===================== TASK: IMU2 =====================
-static void task_imu6050(void*) {
-  Imu6050Data imu2;
-  uint32_t seq = 0;
-  uint64_t prev_us = (uint64_t)esp_timer_get_time();
-  TickType_t lastWake = xTaskGetTickCount();
-  const TickType_t period = pdMS_TO_TICKS(1000 / IMU_HZ);
-
-  for (;;) {
-    bool ok = imu6050_read(imu2);
-
-    uint64_t now_us = (uint64_t)esp_timer_get_time();
-    float dt = (now_us - prev_us) * 1e-6f;
-    prev_us = now_us;
-    if (dt <= 0.0f || dt > 0.1f) dt = 1.0f / IMU_HZ;
-
-    if (ok) {
-      imu2_msg_t m2{};
-      m2.seq = ++seq;
-      m2.t_us = now_us;
-      m2.ax = imu2.ax; m2.ay = imu2.ay; m2.az = imu2.az;
-      m2.gx = imu2.gx; m2.gy = imu2.gy; m2.gz = imu2.gz;
-      m2.dt = dt;
-
-      if (qImu2) xQueueOverwrite(qImu2, &m2);
-    }
 
     vTaskDelayUntil(&lastWake, period);
   }
@@ -224,7 +226,6 @@ static void task_gps(void*) {
 // ===================== TASK: FUSION =====================
 static void task_fusion(void*) {
   imu_msg_t m{};
-  imu2_msg_t m2{};
   gps_msg_t g{}; // snapshot gps ล่าสุด (peek)
 
   static uint32_t last_gps_seq_used = 0;
@@ -242,7 +243,7 @@ static void task_fusion(void*) {
       if (xQueueReceive(qImu, &m, portMAX_DELAY) == pdTRUE) {
       
       // 1. Calc Raw Magnetic Yaw
-      float mag_yaw = atan2f(m.my, m.mx);
+      float mag_yaw = atan2f(m.my0, m.mx0);
 
       // 2. Convert to ENU (East=0, North=90)
       //    Logic: Raw Mag + Declination + 90_deg_offset
@@ -271,9 +272,6 @@ static void task_fusion(void*) {
   for (;;) {
     if (!qImu || xQueueReceive(qImu, &m, portMAX_DELAY) != pdTRUE) continue;
     
-    bool hasImu2 = false;
-    if (qImu2 && xQueuePeek(qImu2, &m2, 0) == pdTRUE) hasImu2 = true;
-
     bool hasGps = false;
     if (qGps && xQueuePeek(qGps, &g, 0) == pdTRUE) hasGps = true;
 
@@ -285,7 +283,7 @@ static void task_fusion(void*) {
         eskf15_init(&ekf);
 
         // คำนวณทิศปัจจุบัน (เหมือนตอน Start)
-        float curr_yaw = atan2f(m.my, m.mx);
+        float curr_yaw = atan2f(m.my0, m.mx0);
         curr_yaw += (DECLINATION_DEG * 0.0174533f) + M_PI_2;
 
         // Force Set Quaternion
@@ -310,42 +308,26 @@ static void task_fusion(void*) {
 
 
     // IMU0 = 9250
-    s.imu0_ax = m.ax; s.imu0_ay = m.ay; s.imu0_az = m.az;
-    s.imu0_gx = m.gx; s.imu0_gy = m.gy; s.imu0_gz = m.gz;
+    s.imu0_ax = m.ax0; s.imu0_ay = m.ay0; s.imu0_az = m.az0;
+    s.imu0_gx = m.gx0; s.imu0_gy = m.gy0; s.imu0_gz = m.gz0;
 
     // IMU1 = 6050
-    s.imu1_ok = hasImu2 ? 1 : 0;
-    if (hasImu2) {
-      s.imu1_ax = m2.ax; s.imu1_ay = m2.ay; s.imu1_az = m2.az;
-      s.imu1_gx = m2.gx; s.imu1_gy = m2.gy; s.imu1_gz = m2.gz;
-    } else {
-      s.imu1_ax = s.imu1_ay = s.imu1_az = NAN;
-      s.imu1_gx = s.imu1_gy = s.imu1_gz = NAN;
-    }
+    s.imu1_ok = m.imu1_ok;
+    s.imu1_ax = m.ax1; s.imu1_ay = m.ay1; s.imu1_az = m.az1;
+    s.imu1_gx = m.gx1; s.imu1_gy = m.gy1; s.imu1_gz = m.gz1;
 
-    s.ax = m.ax; s.ay = m.ay; s.az = m.az;
-    s.gx = m.gx; s.gy = m.gy; s.gz = m.gz;
+    s.ax = m.ax0; s.ay = m.ay0; s.az = m.az0;
+    s.gx = m.gx0; s.gy = m.gy0; s.gz = m.gz0;
+
     s.gps_fix    = hasGps ? g.fix_valid  : 0;
     s.gps_origin = hasGps ? g.origin_set : 0;
-
-    // ---- (optional) compute skew_us if you added this field in state_msg_t
-    // ถ้า state_msg_t ยังไม่มี imu_skew_us ให้ comment block นี้ทิ้ง
-    #if 1
-    s.imu_skew_us = 0;
-    if (hasImu2) {
-      int64_t skew = (int64_t)m.t_us - (int64_t)m2.t_us; // t9250 - t6050
-      if (skew >  2000000) skew =  2000000;
-      if (skew < -2000000) skew = -2000000;
-      s.imu_skew_us = (int32_t)skew;
-    }
-    #endif
 
     if (mode == MODE_RAW) {
       s.roll_deg = s.pitch_deg = s.yaw_deg = 0;
       s.pos_E = s.pos_N = s.pos_U = 0;
     }
     else if (mode == MODE_AHRS) {
-      ahrs_update(&ahrs, m.gx, m.gy, m.gz, m.ax, m.ay, m.az, m.mx, m.my, m.mz, m.dt);
+      ahrs_update(&ahrs, m.gx0, m.gy0, m.gz0, m.ax0, m.ay0, m.az0, m.mx0, m.my0, m.mz0, m.dt);
       ahrs_get_rpy_deg(&ahrs, DECLINATION_DEG, &s.roll_deg, &s.pitch_deg, &s.yaw_deg);
       s.pos_E = s.pos_N = s.pos_U = 0;
     }
@@ -353,8 +335,8 @@ static void task_fusion(void*) {
       // ---------------------------------------------------------
       // 1. Prediction (ทำทุกรอบ! ห้ามหยุด เพื่อความลื่นไหล)
       // ---------------------------------------------------------
-      float gin[3] = {m.gx, m.gy, m.gz};
-      float ain[3] = {m.ax, m.ay, m.az};
+      float gin[3] = {m.gx0, m.gy0, m.gz0};
+      float ain[3] = {m.ax0, m.ay0, m.az0};
       eskf15_predict(&ekf, gin, ain, m.dt);
       // ---------------------------------------------------------
       // 2. GPS Update (ทำเฉพาะเมื่อมี "ข้อมูลใหม่")
@@ -410,7 +392,7 @@ static void task_fusion(void*) {
         t_last_correction = millis();
 
         // --- 3.1 Heading ---
-        float mag_yaw = atan2f(m.my, m.mx); 
+        float mag_yaw = atan2f(m.my0, m.mx0); 
 
         mag_yaw = mag_yaw;
 
@@ -449,6 +431,9 @@ static void task_fusion(void*) {
       s.vel_E = ekf.v[0];
       s.vel_N = ekf.v[1];
       s.vel_U = ekf.v[2];
+
+      s.imu_skew_us = m.skew_us;
+
 
       // --- [NEW] ฝากค่า GPS ไปโชว์ด้วย ---
       if (hasGps) {
@@ -509,7 +494,7 @@ static void task_logger(void*) {
           );
           ESP_LOGI(TAG_IMU, "skew_us = %d (%.2f ms)",
           (int)s.imu_skew_us, (double)s.imu_skew_us/1000.0);
-          
+
           // โชว์ GPS state สั้น ๆ เผื่อดูว่ามีผลรบกวนไหม
           ESP_LOGI(TAG_IMU, "GPS Fix:%d Org:%d | E,N=%.1f,%.1f | vE,vN=%.2f,%.2f",
                    s.gps_fix, s.gps_origin, s.gps_E, s.gps_N, s.gps_vE, s.gps_vN);
@@ -562,13 +547,11 @@ void setup() {
   gps_enu_begin(&gps, GPS_UART, GPS_BAUD, GPS_RX, GPS_TX);
 
   qImu   = xQueueCreate(1, sizeof(imu_msg_t));
-  qImu2  = xQueueCreate(1, sizeof(imu2_msg_t));
   qGps   = xQueueCreate(1, sizeof(gps_msg_t));
   qCmd   = xQueueCreate(8, sizeof(sys_cmd_t));
   qState = xQueueCreate(1, sizeof(state_msg_t));
 
   xTaskCreatePinnedToCore(task_imu,    "IMU",  4096,  NULL, 5, NULL, 1);
-  xTaskCreatePinnedToCore(task_imu6050, "IMU2", 4096, NULL, 5, NULL, 1);
   xTaskCreatePinnedToCore(task_fusion, "FUS",  16384, NULL, 4, NULL, 1);
   xTaskCreatePinnedToCore(task_gps,    "GPS",  4096,  NULL, 3, NULL, 0);
   xTaskCreatePinnedToCore(task_logger, "LOG",  4096,  NULL, 2, NULL, 0);
