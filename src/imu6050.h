@@ -24,3 +24,5 @@ void imu6050_set_gyro_bias(float gxb_rads, float gyb_rads, float gzb_rads);
 // axis map (alignment)
 void imu6050_set_axis_map(axis_map3_t m);
 void imu6050_get_axis_map(axis_map3_t *m);
+
+void imu6050_get_gyro_bias(float *bx, float *by, float *bz);

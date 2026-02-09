@@ -17,7 +17,7 @@
 static float accelBiasX = 0.0f, accelBiasY = 0.0f, accelBiasZ = 0.0f;
 static float accelScaleX = 1.0f, accelScaleY = 1.0f, accelScaleZ = 1.0f;
 
-static float gyroBiasX  = 0.0f, gyroBiasY  = 0.0f, gyroBiasZ  = 0.0f;
+static float gyroBiasX  = -0.021285f, gyroBiasY  = -0.005232f, gyroBiasZ  = 0.005263f;
 
 // axis map (alignment)
 static axis_map3_t g_map = { 0,1,2, +1,+1,+1 }; // identity
@@ -168,4 +168,11 @@ bool imu6050_read(Imu6050Data &out)
     apply_axis_map3(&g_map, &out.gx, &out.gy, &out.gz);
 
     return true;
+}
+
+void imu6050_get_gyro_bias(float *bx, float *by, float *bz)
+{
+  if (bx) *bx = gyroBiasX;
+  if (by) *by = gyroBiasY;
+  if (bz) *bz = gyroBiasZ;
 }

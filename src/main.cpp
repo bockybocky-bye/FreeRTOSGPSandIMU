@@ -118,9 +118,12 @@ static volatile FusionMode current_mode = MODE_AHRS;
 static const float DECLINATION_DEG = -0.6509f;
 
 // ACC calib (IMU0)
-static const float ACC_BX = 0.631598f, ACC_BY = 0.328748f, ACC_BZ = -1.523107f;
-static const float ACC_SX = 1.002661f, ACC_SY = 1.003251f, ACC_SZ = 0.987523f;
+static const float ACC0_BX = 0.631598f, ACC0_BY = 0.328748f, ACC0_BZ = -1.523107f;
+static const float ACC0_SX = 1.002661f, ACC0_SY = 1.003251f, ACC0_SZ = 0.987523f;
 
+// ACC calib (IMU1)
+static const float ACC1_BX = -0.081551f, ACC1_BY = -0.059086f, ACC1_BZ = 0.014973f;
+static const float ACC1_SX = 1.002152f, ACC1_SY = 1.002208f, ACC1_SZ = 0.986796f;
 
 
 // ===================== TASK: IMU0 and IMU1 =====================
@@ -541,7 +544,9 @@ void setup() {
   
   axis_map3_t map6050 = { 0, 1, 2, +1, +1, +1 };
   imu6050_set_axis_map(map6050);
-  imu9250_set_accel_calibration(ACC_BX, ACC_BY, ACC_BZ, ACC_SX, ACC_SY, ACC_SZ);
+
+  imu9250_set_accel_calibration(ACC0_BX, ACC0_BY, ACC0_BZ, ACC0_SX, ACC0_SY, ACC0_SZ);
+  imu6050_set_accel_calibration(ACC1_BX, ACC1_BY, ACC1_BZ, ACC1_SX, ACC1_SX, ACC1_SZ);
 
   gps_enu_init(&gps);
   gps_enu_begin(&gps, GPS_UART, GPS_BAUD, GPS_RX, GPS_TX);
