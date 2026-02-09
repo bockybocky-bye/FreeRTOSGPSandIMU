@@ -1,0 +1,31 @@
+#include "mounts.h"
+#include <stddef.h> 
+
+// ---------------------------------------------------------
+//  CONFIG: Lever Arm Offsets (หน่วย: เมตร)
+//  Frame: Body Frame (X=หน้า, Y=ขวา, Z=ลง) <-- เช็คทิศดีๆ นะครับ
+// ---------------------------------------------------------
+static const mount_offset_t offsets[MOUNT_COUNT] = {
+    // --- GPS ---
+    // อยู่หน้ารถ 30cm, สูงกว่า Reference 10cm (Z ติดลบเพราะ Z+ ชี้ลง)
+    [MOUNT_GPS_MAIN] = { +0.30f,  +0.00f,  -0.10f }, 
+    [MOUNT_GPS_SEC]  = { -0.30f,  +0.00f,  -0.10f }, 
+
+    // --- IMU ตัวหลัก (จุดอ้างอิง) ---
+    // ต้องเป็น 0,0,0 เสมอ เพราะเราให้ตัวนี้เป็นจุดหมุน
+    [MOUNT_IMU_MAIN] = {  0.00f,   0.00f,   0.00f }, 
+
+    // --- IMU ตัวเสริม (วัดระยะเทียบกับตัวหลัก) ---
+    // ตัวอย่าง: อยู่ขวา 10cm
+    [MOUNT_IMU_AUX1] = {  0.00f,  +0.10f,   0.00f }, 
+    // ตัวอย่าง: อยู่ซ้าย 10cm
+
+};
+
+const mount_offset_t* mount_get_config(mount_id_t id) {
+    // เช็ค Error กันคนเรียก id เกิน
+    if (id < 0 || id >= MOUNT_COUNT) {
+        return NULL; 
+    }
+    return &offsets[id];
+}
