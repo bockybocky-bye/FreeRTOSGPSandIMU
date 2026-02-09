@@ -81,6 +81,9 @@ static const float MAG_AINV[3][3] = {
 // เปิด/ปิดการใช้ Magneto calibration ในงานจริง
 static const bool USE_MAGNETO_CAL = true;
 
+static axis_map3_t g_map_9250 = { 0, 1, 2, +1, +1, +1 }; // identity
+
+
 // -------------------- I2C helpers --------------------
 static void i2cWriteByte(uint8_t addr, uint8_t reg, uint8_t data)
 {
@@ -420,9 +423,9 @@ bool imu9250_read(Imu9250Data &out)
     computeAngles(out);   // จะคำนวณ roll/pitch/yaw_deg ให้
     }
     */
-    apply_axis_map3(&out.ax, &out.ay, &out.az);
-    apply_axis_map3(&out.gx, &out.gy, &out.gz);
-    apply_axis_map3(&out.mx, &out.my, &out.mz);  
+    apply_axis_map3(&g_map_9250, &out.ax, &out.ay, &out.az);
+    apply_axis_map3(&g_map_9250, &out.gx, &out.gy, &out.gz);
+    apply_axis_map3(&g_map_9250, &out.mx, &out.my, &out.mz);
     g_lastData = out;
 
     return g_lastMagUpdated;
@@ -709,16 +712,8 @@ bool imu9250_mag_was_updated(void)
 {
     return g_lastMagUpdated;
 }
-static axis_map3_t g_map = { 0,1,2, +1,+1,+1 }; // default = identity
 
-void imu9250_set_axis_map(axis_map3_t m){ g_map = m; }
-void imu9250_get_axis_map(axis_map3_t *m){ if(m) *m = g_map; }
 
-static inline void apply_axis_map3(float *x, float *y, float *z)
-{
-  float s[3] = {*x, *y, *z};
-  float bx = (float)g_map.sx * s[g_map.ix];
-  float by = (float)g_map.sy * s[g_map.iy];
-  float bz = (float)g_map.sz * s[g_map.iz];
-  *x = bx; *y = by; *z = bz;
-}
+void imu9250_set_axis_map(axis_map3_t m){ g_map_9250  = m; }
+void imu9250_get_axis_map(axis_map3_t *m){ if(m) *m = g_map_9250 ; }
+

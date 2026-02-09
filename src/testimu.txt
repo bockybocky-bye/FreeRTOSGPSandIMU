@@ -1,0 +1,33 @@
+#include <Arduino.h>
+#include <Wire.h>
+
+static const int SDA_PIN = 21;
+static const int SCL_PIN = 22;
+
+void i2c_scan() {
+  Serial.println("\nI2C scan...");
+  int count = 0;
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    uint8_t err = Wire.endTransmission();
+    if (err == 0) {
+      Serial.print("Found 0x");
+      if (addr < 16) Serial.print("0");
+      Serial.println(addr, HEX);
+      count++;
+    }
+  }
+  Serial.print("Total devices: ");
+  Serial.println(count);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(100000); // เริ่มที่ 100k ก่อน เพื่อความชัวร์
+  i2c_scan();
+}
+
+void loop() {}

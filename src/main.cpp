@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include <math.h>
 
+#include "imu6050.h"   // <-- เพิ่ม
 #include "imu9250.h"
 #include "GPS_ENU.h"
 #include "ahrs.h"
@@ -18,6 +19,7 @@
 static const char* TAG_GPS  = "gps";
 static const char* TAG_LOG  = "logger";
 static const char* TAG_FUS  = "fusion";
+static const char* TAG_IMU  = "imu-cmp";   // <-- เพิ่มบรรทัดนี้
 
 static const int SDA_PIN = 21;
 static const int SCL_PIN = 22;
@@ -30,7 +32,7 @@ static const uint32_t GPS_BAUD = 9600;
 static const int IMU_HZ = 100;
 static const int LOG_HZ = 10;
 
-typedef enum { MODE_AHRS = 0, MODE_EKF = 1, MODE_RAW = 2 } FusionMode;
+typedef enum { MODE_AHRS = 0, MODE_EKF = 1, MODE_RAW = 2 , MODE_IMU = 3} FusionMode;
 
 // ===================== STRUCTS =====================
 typedef struct {
@@ -38,6 +40,13 @@ typedef struct {
   float ax, ay, az, gx, gy, gz, mx, my, mz;
   float dt;
 } imu_msg_t;
+
+typedef struct {
+  uint32_t seq;
+  float ax, ay, az;
+  float gx, gy, gz;
+  float dt;
+} imu2_msg_t;
 
 typedef struct {
   uint32_t seq;
@@ -52,7 +61,8 @@ typedef enum {
   CMD_CLEAR_ORIGIN,
   MODE_SET_AHRS,
   MODE_SET_EKF,
-  MODE_SET_RAW
+  MODE_SET_RAW,
+  MODE_SET_IMU // <--- New
 } sys_cmd_t;
 
 typedef struct {
@@ -69,7 +79,14 @@ typedef struct {
   float gps_E, gps_N, gps_U;    // ตำแหน่งดิบ
   float gps_vE, gps_vN, gps_vU; // ความเร็วดิบ
 
+    // --- RAW IMU compare (IMU0=9250, IMU1=6050) ---
+  float imu0_ax, imu0_ay, imu0_az, imu0_gx, imu0_gy, imu0_gz;
+  float imu1_ax, imu1_ay, imu1_az, imu1_gx, imu1_gy, imu1_gz;
+  uint8_t imu1_ok;
+
+  // raw from IMU0 for existing logs
   float ax, ay, az, gx, gy, gz;
+
   float bgx, bgy, bgz;
   float bax, bay, baz;
 
@@ -79,6 +96,7 @@ typedef struct {
 
 // ===================== GLOBALS =====================
 static QueueHandle_t qImu   = nullptr;
+static QueueHandle_t qImu2 = nullptr;   // <-- MPU6050 mailbox
 static QueueHandle_t qGps   = nullptr;
 static QueueHandle_t qCmd   = nullptr;
 static QueueHandle_t qState = nullptr;
@@ -91,13 +109,13 @@ static volatile FusionMode current_mode = MODE_AHRS;
 
 static const float DECLINATION_DEG = -0.6509f;
 
-// ACC calib
+// ACC calib (IMU0)
 static const float ACC_BX = 0.631598f, ACC_BY = 0.328748f, ACC_BZ = -1.523107f;
 static const float ACC_SX = 1.002661f, ACC_SY = 1.003251f, ACC_SZ = 0.987523f;
 
 
 
-// ===================== TASK: IMU =====================
+// ===================== TASK: IMU0 =====================
 static void task_imu(void*) {
   Imu9250Data imu;
   uint32_t seq = 0;
@@ -126,10 +144,41 @@ static void task_imu(void*) {
   }
 }
 
+// ===================== TASK: IMU2 =====================
+static void task_imu6050(void*) {
+  Imu6050Data imu2;
+  uint32_t seq = 0;
+  uint64_t prev_us = (uint64_t)esp_timer_get_time();
+  TickType_t lastWake = xTaskGetTickCount();
+  const TickType_t period = pdMS_TO_TICKS(1000 / IMU_HZ);
+
+  for (;;) {
+    bool ok = imu6050_read(imu2);
+
+    uint64_t now_us = (uint64_t)esp_timer_get_time();
+    float dt = (now_us - prev_us) * 1e-6f;
+    prev_us = now_us;
+    if (dt <= 0.0f || dt > 0.1f) dt = 1.0f / IMU_HZ;
+
+    if (ok) {
+      imu2_msg_t m2{};
+      m2.seq = ++seq;
+      m2.ax = imu2.ax; m2.ay = imu2.ay; m2.az = imu2.az;
+      m2.gx = imu2.gx; m2.gy = imu2.gy; m2.gz = imu2.gz;
+      m2.dt = dt;
+
+      if (qImu2) xQueueOverwrite(qImu2, &m2);
+    }
+
+    vTaskDelayUntil(&lastWake, period);
+  }
+}
+
 // ===================== TASK: GPS & COMMAND =====================
 static void task_gps(void*) {
   sys_cmd_t cmd;
   uint32_t seq = 0;
+  
 
   TickType_t lastWake = xTaskGetTickCount();
   const TickType_t period = pdMS_TO_TICKS(10); // ~100Hz parse
@@ -141,6 +190,7 @@ static void task_gps(void*) {
       else if (cmd == MODE_SET_AHRS) current_mode = MODE_AHRS;
       else if (cmd == MODE_SET_EKF) { current_mode = MODE_EKF; }
       else if (cmd == MODE_SET_RAW) current_mode = MODE_RAW;
+      else if (cmd == MODE_SET_IMU) current_mode = MODE_IMU;
 
       ESP_LOGW(TAG_GPS, "Command processed: %d", (int)cmd);
     }
@@ -167,6 +217,7 @@ static void task_gps(void*) {
 // ===================== TASK: FUSION =====================
 static void task_fusion(void*) {
   imu_msg_t m{};
+  imu2_msg_t m2{};
   gps_msg_t g{}; // snapshot gps ล่าสุด (peek)
 
   static uint32_t last_gps_seq_used = 0;
@@ -212,6 +263,9 @@ static void task_fusion(void*) {
 
   for (;;) {
     if (!qImu || xQueueReceive(qImu, &m, portMAX_DELAY) != pdTRUE) continue;
+    
+    bool hasImu2 = false;
+    if (qImu2 && xQueuePeek(qImu2, &m2, 0) == pdTRUE) hasImu2 = true;
 
     bool hasGps = false;
     if (qGps && xQueuePeek(qGps, &g, 0) == pdTRUE) hasGps = true;
@@ -242,8 +296,26 @@ static void task_fusion(void*) {
       prev_mode = mode;
     }
 
+
+
     state_msg_t s{};
     s.mode = (uint8_t)mode;
+
+
+    // IMU0 = 9250
+    s.imu0_ax = m.ax; s.imu0_ay = m.ay; s.imu0_az = m.az;
+    s.imu0_gx = m.gx; s.imu0_gy = m.gy; s.imu0_gz = m.gz;
+
+    // IMU1 = 6050
+    s.imu1_ok = hasImu2 ? 1 : 0;
+    if (hasImu2) {
+      s.imu1_ax = m2.ax; s.imu1_ay = m2.ay; s.imu1_az = m2.az;
+      s.imu1_gx = m2.gx; s.imu1_gy = m2.gy; s.imu1_gz = m2.gz;
+    } else {
+      s.imu1_ax = s.imu1_ay = s.imu1_az = NAN;
+      s.imu1_gx = s.imu1_gy = s.imu1_gz = NAN;
+    }
+
     s.ax = m.ax; s.ay = m.ay; s.az = m.az;
     s.gx = m.gx; s.gy = m.gy; s.gz = m.gz;
     s.gps_fix    = hasGps ? g.fix_valid  : 0;
@@ -395,6 +467,34 @@ static void task_logger(void*) {
         // โหมดดูมุม (Compass)
         ESP_LOGI(TAG_LOG, "AHRS | RPY: %5.1f, %5.1f, %5.1f | Fix:%d Org:%d", 
                  s.roll_deg, s.pitch_deg, s.yaw_deg, s.gps_fix, s.gps_origin);
+      }
+      else if (s.mode == MODE_IMU){
+        // --- IMU compare mode ---
+        if (s.imu1_ok && !isnan(s.imu1_ax)) {
+          float a0n = sqrtf(s.imu0_ax*s.imu0_ax + s.imu0_ay*s.imu0_ay + s.imu0_az*s.imu0_az);
+          float a1n = sqrtf(s.imu1_ax*s.imu1_ax + s.imu1_ay*s.imu1_ay + s.imu1_az*s.imu1_az);
+          float dot = s.imu0_ax*s.imu1_ax + s.imu0_ay*s.imu1_ay + s.imu0_az*s.imu1_az;
+          float cosang = dot / (a0n*a1n + 1e-6f);
+
+          ESP_LOGI(TAG_IMU,
+            "A0(9250)=%.2f %.2f %.2f |a0|=%.2f  ||  A1(6050)=%.2f %.2f %.2f |a1|=%.2f  cos=%.3f",
+            s.imu0_ax, s.imu0_ay, s.imu0_az, a0n,
+            s.imu1_ax, s.imu1_ay, s.imu1_az, a1n,
+            cosang
+          );
+
+          ESP_LOGI(TAG_IMU,
+            "G0(9250)=%.3f %.3f %.3f  ||  G1(6050)=%.3f %.3f %.3f",
+            s.imu0_gx, s.imu0_gy, s.imu0_gz,
+            s.imu1_gx, s.imu1_gy, s.imu1_gz
+          );
+
+          // โชว์ GPS state สั้น ๆ เผื่อดูว่ามีผลรบกวนไหม
+          ESP_LOGI(TAG_IMU, "GPS Fix:%d Org:%d | E,N=%.1f,%.1f | vE,vN=%.2f,%.2f",
+                   s.gps_fix, s.gps_origin, s.gps_E, s.gps_N, s.gps_vE, s.gps_vN);
+        } else {
+          ESP_LOGW(TAG_IMU, "No IMU6050 data yet");
+        }
       } 
       else { 
         // MODE_EKF : แสดงผลเทียบกันชัดๆ
@@ -427,22 +527,32 @@ void setup() {
   Wire.setClock(400000);
 
   imu9250_init();
+  imu6050_init();
+  
+  axis_map3_t map9250 = { 0, 1, 2, +1, +1, +1 };
+  imu9250_set_axis_map(map9250);
+
+  
+  axis_map3_t map6050 = { 0, 1, 2, +1, +1, +1 };
+  imu6050_set_axis_map(map6050);
   imu9250_set_accel_calibration(ACC_BX, ACC_BY, ACC_BZ, ACC_SX, ACC_SY, ACC_SZ);
 
   gps_enu_init(&gps);
   gps_enu_begin(&gps, GPS_UART, GPS_BAUD, GPS_RX, GPS_TX);
 
   qImu   = xQueueCreate(1, sizeof(imu_msg_t));
+  qImu2  = xQueueCreate(1, sizeof(imu2_msg_t));
   qGps   = xQueueCreate(1, sizeof(gps_msg_t));
   qCmd   = xQueueCreate(8, sizeof(sys_cmd_t));
   qState = xQueueCreate(1, sizeof(state_msg_t));
 
   xTaskCreatePinnedToCore(task_imu,    "IMU",  4096,  NULL, 5, NULL, 1);
+  xTaskCreatePinnedToCore(task_imu6050, "IMU2", 4096, NULL, 5, NULL, 1);
   xTaskCreatePinnedToCore(task_fusion, "FUS",  16384, NULL, 4, NULL, 1);
   xTaskCreatePinnedToCore(task_gps,    "GPS",  4096,  NULL, 3, NULL, 0);
   xTaskCreatePinnedToCore(task_logger, "LOG",  4096,  NULL, 2, NULL, 0);
 
-  Serial.println("SYSTEM READY: a=AHRS, k=EKF, r=RAW, o=Origin, c=ClearOrigin");
+  Serial.println("SYSTEM READY: a=AHRS, k=EKF, r=RAW, i=IMU_TEST,o=Origin, c=ClearOrigin");
 }
 
 void loop() {
@@ -455,6 +565,8 @@ void loop() {
     else if (c == 'r') cmd = MODE_SET_RAW;
     else if (c == 'o') cmd = CMD_SET_ORIGIN;
     else if (c == 'c') cmd = CMD_CLEAR_ORIGIN;
+    else if (c == 'i') cmd = MODE_SET_IMU;     // <-- NEW
+
 
     if (cmd != CMD_NONE && qCmd) xQueueSend(qCmd, &cmd, 0);
   }
