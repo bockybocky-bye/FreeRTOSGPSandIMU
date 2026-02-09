@@ -34,15 +34,18 @@ static const int LOG_HZ = 10;
 
 typedef enum { MODE_AHRS = 0, MODE_EKF = 1, MODE_RAW = 2 , MODE_IMU = 3} FusionMode;
 
+
 // ===================== STRUCTS =====================
 typedef struct {
   uint32_t seq;
+  uint64_t t_us;                 // << เพิ่ม
   float ax, ay, az, gx, gy, gz, mx, my, mz;
   float dt;
 } imu_msg_t;
 
 typedef struct {
   uint32_t seq;
+  uint64_t t_us;                 // << เพิ่ม
   float ax, ay, az;
   float gx, gy, gz;
   float dt;
@@ -90,6 +93,8 @@ typedef struct {
   float bgx, bgy, bgz;
   float bax, bay, baz;
 
+  int32_t imu_skew_us;   // NEW: t9250 - t6050 (microseconds)
+
   uint8_t gps_fix;
   uint8_t gps_origin;
 } state_msg_t;
@@ -133,6 +138,7 @@ static void task_imu(void*) {
 
     imu_msg_t m{};
     m.seq = ++seq;
+    m.t_us = now_us;
     m.ax = imu.ax; m.ay = imu.ay; m.az = imu.az;
     m.gx = imu.gx; m.gy = imu.gy; m.gz = imu.gz;
     m.mx = imu.mx; m.my = imu.my; m.mz = imu.mz;
@@ -163,6 +169,7 @@ static void task_imu6050(void*) {
     if (ok) {
       imu2_msg_t m2{};
       m2.seq = ++seq;
+      m2.t_us = now_us;
       m2.ax = imu2.ax; m2.ay = imu2.ay; m2.az = imu2.az;
       m2.gx = imu2.gx; m2.gy = imu2.gy; m2.gz = imu2.gz;
       m2.dt = dt;
@@ -320,6 +327,18 @@ static void task_fusion(void*) {
     s.gx = m.gx; s.gy = m.gy; s.gz = m.gz;
     s.gps_fix    = hasGps ? g.fix_valid  : 0;
     s.gps_origin = hasGps ? g.origin_set : 0;
+
+    // ---- (optional) compute skew_us if you added this field in state_msg_t
+    // ถ้า state_msg_t ยังไม่มี imu_skew_us ให้ comment block นี้ทิ้ง
+    #if 1
+    s.imu_skew_us = 0;
+    if (hasImu2) {
+      int64_t skew = (int64_t)m.t_us - (int64_t)m2.t_us; // t9250 - t6050
+      if (skew >  2000000) skew =  2000000;
+      if (skew < -2000000) skew = -2000000;
+      s.imu_skew_us = (int32_t)skew;
+    }
+    #endif
 
     if (mode == MODE_RAW) {
       s.roll_deg = s.pitch_deg = s.yaw_deg = 0;
@@ -488,7 +507,9 @@ static void task_logger(void*) {
             s.imu0_gx, s.imu0_gy, s.imu0_gz,
             s.imu1_gx, s.imu1_gy, s.imu1_gz
           );
-
+          ESP_LOGI(TAG_IMU, "skew_us = %d (%.2f ms)",
+          (int)s.imu_skew_us, (double)s.imu_skew_us/1000.0);
+          
           // โชว์ GPS state สั้น ๆ เผื่อดูว่ามีผลรบกวนไหม
           ESP_LOGI(TAG_IMU, "GPS Fix:%d Org:%d | E,N=%.1f,%.1f | vE,vN=%.2f,%.2f",
                    s.gps_fix, s.gps_origin, s.gps_E, s.gps_N, s.gps_vE, s.gps_vN);
