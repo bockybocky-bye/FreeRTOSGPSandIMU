@@ -8,12 +8,15 @@
 #include "ahrs.h"
 #include "eskf15.h"
 #include "Quaternion.h"
+#include "mounts.h"
+#include "lever_arm.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+
 
 // ===================== TAGS & CONFIG =====================
 static const char* TAG_GPS  = "gps";
@@ -90,6 +93,10 @@ typedef struct {
   float imu0_ax, imu0_ay, imu0_az, imu0_gx, imu0_gy, imu0_gz;
   float imu1_ax, imu1_ay, imu1_az, imu1_gx, imu1_gy, imu1_gz;
   uint8_t imu1_ok;
+
+  // +++ [เพิ่มตรงนี้] ตัวแปรสำหรับเก็บค่าที่แก้ Lever Arm แล้ว +++
+  float imu0_acx, imu0_acy, imu0_acz; // Corrected 9250
+  float imu1_acx, imu1_acy, imu1_acz; // Corrected 6050
 
   // raw from IMU0 for existing logs
   float ax, ay, az, gx, gy, gz;
@@ -236,6 +243,8 @@ static void task_fusion(void*) {
   ahrs_init(&ahrs, 6.2f, 0.02f);
 
   static FusionMode prev_mode = MODE_AHRS;
+  const mount_offset_t* off_9250 = mount_get_config(MOUNT_IMU_9250);
+  const mount_offset_t* off_6050 = mount_get_config(MOUNT_IMU_6050);
 
   FusionMode mode = current_mode;
   if (mode != prev_mode) {
@@ -277,6 +286,46 @@ static void task_fusion(void*) {
     
     bool hasGps = false;
     if (qGps && xQueuePeek(qGps, &g, 0) == pdTRUE) hasGps = true;
+    // =================================================================
+    //  STEP 1: เตรียมข้อมูลดิบ
+    // =================================================================
+    float a0[3] = {m.ax0, m.ay0, m.az0};
+    float g0[3] = {m.gx0, m.gy0, m.gz0}; // rad/s
+    // =================================================================
+    //  STEP 2: Lever Arm Correction (ย้าย Accel มาที่ Center)
+    // =================================================================
+    float a0_center[3]; // ค่า 9250 ที่ย้ายมา Center แล้ว
+    float a1_center[3]; // ค่า 6050 ที่ย้ายมา Center เเล้ว
+    // คำนวณ 9250 -> Center
+    lever_arm_acc_to_ref_b(a0, g0, off_9250, a0_center);
+
+    float fused_a[3];
+    float fused_g[3];
+
+    // =================================================================
+    //  STEP 3: Sensor Fusion (รวม 9250 + 6050)
+    // =================================================================
+    if (m.imu1_ok) {
+        float a1[3] = {m.ax1, m.ay1, m.az1};
+        float g1[3] = {m.gx1, m.gy1, m.gz1};
+
+        // คำนวณ 6050 -> Center
+        lever_arm_acc_to_ref_b(a1, g1, off_6050, a1_center);
+
+        // จับบวกกันหาร 2 (Weighted Average: 50/50)
+        for(int i=0; i<3; i++) {
+            fused_a[i] = (a0_center[i] + a1_center[i]) * 0.5f;
+            fused_g[i] = (g0[i] + g1[i]) * 0.5f;
+        }
+    } else {
+        // ถ้า 6050 พัง หรืออ่านไม่ได้ ให้ใช้ 9250 ตัวเดียว (Fail-safe)
+        for(int i=0; i<3; i++) {
+            fused_a[i] = a0_center[i];
+            fused_g[i] = g0[i];
+
+            a1_center[i] = 0.0f;
+        }
+    }
 
     FusionMode mode = current_mode;
 
@@ -319,8 +368,22 @@ static void task_fusion(void*) {
     s.imu1_ax = m.ax1; s.imu1_ay = m.ay1; s.imu1_az = m.az1;
     s.imu1_gx = m.gx1; s.imu1_gy = m.gy1; s.imu1_gz = m.gz1;
 
-    s.ax = m.ax0; s.ay = m.ay0; s.az = m.az0;
-    s.gx = m.gx0; s.gy = m.gy0; s.gz = m.gz0;
+    // +++ [เพิ่มตรงนี้] ส่งค่า Lever Arm Corrected ออกไป +++
+    s.imu0_acx = a0_center[0]; 
+    s.imu0_acy = a0_center[1]; 
+    s.imu0_acz = a0_center[2];
+
+    if (m.imu1_ok) {
+        s.imu1_acx = a1_center[0]; 
+        s.imu1_acy = a1_center[1]; 
+        s.imu1_acz = a1_center[2];
+    } else {
+        s.imu1_acx = NAN; s.imu1_acy = NAN; s.imu1_acz = NAN;
+    }
+
+    // *** ค่าที่นำไปใช้จริง คือค่า Fused ***
+    s.ax = fused_a[0]; s.ay = fused_a[1]; s.az = fused_a[2];
+    s.gx = fused_g[0]; s.gy = fused_g[1]; s.gz = fused_g[2];
 
     s.gps_fix    = hasGps ? g.fix_valid  : 0;
     s.gps_origin = hasGps ? g.origin_set : 0;
@@ -340,7 +403,7 @@ static void task_fusion(void*) {
       // ---------------------------------------------------------
       float gin[3] = {m.gx0, m.gy0, m.gz0};
       float ain[3] = {m.ax0, m.ay0, m.az0};
-      eskf15_predict(&ekf, gin, ain, m.dt);
+      eskf15_predict(&ekf, fused_g, fused_a, m.dt);
       // ---------------------------------------------------------
       // 2. GPS Update (ทำเฉพาะเมื่อมี "ข้อมูลใหม่")
       // ---------------------------------------------------------
@@ -369,6 +432,10 @@ static void task_fusion(void*) {
         } 
         // --- ถ้าช้ากว่า 0.3 m/s ถือว่า "จอดนิ่ง" (Zero Velocity) ---
         else {
+            ekf.v[0] = 0.0f; // Velocity East
+            ekf.v[1] = 0.0f; // Velocity North
+            ekf.v[2] = 0.0f; // Velocity Up
+
             float zero_vel[3] = {0.0f, 0.0f, 0.0f};
             
             // 1. บังคับความเร็วเป็น 0 แบบโหดๆ (Sigma 0.05 คือเชื่อมากกก)
@@ -498,6 +565,24 @@ static void task_logger(void*) {
           ESP_LOGI(TAG_IMU, "skew_us = %d (%.2f ms)",
           (int)s.imu_skew_us, (double)s.imu_skew_us/1000.0);
 
+          // ---- 3. Lever-arm Corrected Compare (Center) ----
+          // สำคัญ! ดูว่าค่าที่แก้ระยะแล้ว มันตรงกันมากขึ้นไหม
+          if (s.imu1_ok && !isnan(s.imu0_acx) && !isnan(s.imu1_acx)) {
+            float c0n = sqrtf(s.imu0_acx*s.imu0_acx + s.imu0_acy*s.imu0_acy + s.imu0_acz*s.imu0_acz);
+            float c1n = sqrtf(s.imu1_acx*s.imu1_acx + s.imu1_acy*s.imu1_acy + s.imu1_acz*s.imu1_acz);
+            float dotc = s.imu0_acx*s.imu1_acx + s.imu0_acy*s.imu1_acy + s.imu0_acz*s.imu1_acz;
+            float cosc = dotc / (c0n*c1n + 1e-6f);
+
+            ESP_LOGI(TAG_IMU,
+              "A_CTR | IMU0:%.2f %.2f %.2f |%.2f|  ||  IMU1:%.2f %.2f %.2f |%.2f|  cos=%.3f",
+              s.imu0_acx, s.imu0_acy, s.imu0_acz, c0n,
+              s.imu1_acx, s.imu1_acy, s.imu1_acz, c1n,
+              cosc
+            );
+          } else {
+             ESP_LOGW(TAG_IMU, "A_CTR | Waiting for IMU1 or valid data...");
+          }
+
           // โชว์ GPS state สั้น ๆ เผื่อดูว่ามีผลรบกวนไหม
           ESP_LOGI(TAG_IMU, "GPS Fix:%d Org:%d | E,N=%.1f,%.1f | vE,vN=%.2f,%.2f",
                    s.gps_fix, s.gps_origin, s.gps_E, s.gps_N, s.gps_vE, s.gps_vN);
@@ -546,7 +631,7 @@ void setup() {
   imu6050_set_axis_map(map6050);
 
   imu9250_set_accel_calibration(ACC0_BX, ACC0_BY, ACC0_BZ, ACC0_SX, ACC0_SY, ACC0_SZ);
-  imu6050_set_accel_calibration(ACC1_BX, ACC1_BY, ACC1_BZ, ACC1_SX, ACC1_SX, ACC1_SZ);
+  imu6050_set_accel_calibration(ACC1_BX, ACC1_BY, ACC1_BZ, ACC1_SX, ACC1_SY, ACC1_SZ);
 
   gps_enu_init(&gps);
   gps_enu_begin(&gps, GPS_UART, GPS_BAUD, GPS_RX, GPS_TX);
