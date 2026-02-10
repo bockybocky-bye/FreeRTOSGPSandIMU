@@ -37,8 +37,11 @@ static float s_scX  = 1.0f, s_scY  = 1.0f, s_scZ  = 1.0f;
 
 // Magneto (Ainv, b)
 static float MAG_B[3] = {0,0,0};
+
 static float MAG_AINV[3][3] = {
-  {1,0,0},{0,1,0},{0,0,1}
+  {1,0,0},
+  {0,1,0},
+  {0,0,1}
 };
 static bool USE_MAGNETO = false;
 

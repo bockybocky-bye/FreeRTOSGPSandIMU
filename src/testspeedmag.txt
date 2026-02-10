@@ -1,0 +1,63 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include "hmc5883l.h" // อย่าลืมวางไฟล์ .h และ .cpp ไว้โฟลเดอร์เดียวกัน
+
+// ตัวแปรสำหรับนับความถี่
+uint32_t counter = 0;
+uint32_t lastTime = 0;
+
+void setup() {
+    Serial.begin(115200);
+    
+    // สำคัญ! ต้องตั้ง I2C เป็น Fast Mode (400kHz) 
+    // ไม่งั้น I2C จะเป็นคอขวด ทำให้ความถี่ตก
+    Wire.begin();
+    Wire.setClock(400000); 
+
+    Serial.println("--------------------------------");
+    Serial.println("Starting HMC5883L Speed Test...");
+
+    // Init Sensor
+    if (hmc5883l_init()) {
+        Serial.println("Sensor Found! (0x1E)");
+    } else {
+        Serial.println("Sensor NOT Found! Check Wiring.");
+        while(1); // หยุดทำงานถ้าไม่เจอ
+    }
+    
+    lastTime = millis();
+}
+
+void loop() {
+    Hmc5883lData data;
+
+    // พยายามอ่านค่าต่อเนื่อง
+    // ฟังก์ชัน hmc5883l_read ของเราฉลาดพอที่จะ return false ถ้าข้อมูลใหม่ยังไม่มา
+    if (hmc5883l_read(&data)) {
+        // ถ้าเข้ามาในนี้ แปลว่าได้ข้อมูลชุดใหม่จริง (New Data Ready)
+        counter++;
+        
+        // (Optional) ปริ้นค่าดูบ้างเป็นระยะ (ระวัง! อย่าปริ้นทุกรอบเพราะจะดึงความถี่ร่วง)
+        // Serial.print(data.mx); Serial.print(" "); ...
+    }
+
+    // ครบ 1 วินาที ให้สรุปยอด
+    if (millis() - lastTime >= 1000) {
+        lastTime = millis();
+        
+        Serial.print("Update Rate: ");
+        Serial.print(counter);
+        Serial.println(" Hz");
+
+        // เช็คผลลัพธ์
+        if (counter > 70 && counter < 80) {
+            Serial.println(" -> Status: PERFECT (Max Speed)");
+        } else if (counter > 100) {
+            Serial.println(" -> Status: SUSPICIOUS (Too fast! Maybe reading duplicates?)");
+        } else if (counter < 10) {
+             Serial.println(" -> Status: TOO SLOW (Check wiring or interference)");
+        }
+
+        counter = 0; // รีเซ็ตตัวนับ
+    }
+}
