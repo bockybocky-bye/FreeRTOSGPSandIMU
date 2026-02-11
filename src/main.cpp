@@ -799,6 +799,9 @@ void setup() {
   axis_map3_t map6050 = { 0, 1, 2, +1, +1, +1 };
   imu6050_set_axis_map(map6050);
 
+  axis_map3_t mapKVH = { 0, 1, 2 , +1, +1, +1 };
+  kvh1775_set_axis_map(mapKVH);
+
   imu9250_set_accel_calibration(ACC0_BX, ACC0_BY, ACC0_BZ, ACC0_SX, ACC0_SY, ACC0_SZ);
   imu6050_set_accel_calibration(ACC1_BX, ACC1_BY, ACC1_BZ, ACC1_SX, ACC1_SY, ACC1_SZ);
   kvh1775_set_bias(GYRO_BX, GYRO_BY, GYRO_BZ, ACC2_BX, ACC2_BY, ACC2_BZ);
