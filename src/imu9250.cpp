@@ -46,9 +46,9 @@ static float accelScaleY = 1.0f;
 static float accelScaleZ = 1.0f;
 
 
-static float gyroBiasX  = -0.047896f;  // [rad/s]
-static float gyroBiasY  = -0.059386f;
-static float gyroBiasZ  =  0.003476f;
+static float gyroBiasX  = -0.065138f;  // [rad/s]
+static float gyroBiasY  = -0.055220f;
+static float gyroBiasZ  =  0.05669f;
 
 
 // ค่าเก็บไว้ล่าสุด (ถ้า mag ยังไม่ ready จะใช้ค่าก่อนหน้า)
@@ -68,14 +68,14 @@ static float rpZeroPitchDeg = 0.0f;
 // ===================== Magneto 1.2 calibration params =====================
 // ✅ ใส่ค่าจากหน้าจอ Magneto 1.2 ตรง "Combined bias (b)" (3 ค่า)
 static const float MAG_B[3] = {
-  -32.668990f,  36.659508f,  36.107776f
+  -31.96901f,  40.010620f,  51.380755f
 };
 
 // ✅ ใส่ค่าจากหน้าจอ Magneto 1.2 ตรง "Correction ... (A^-1)" (3x3)
 static const float MAG_AINV[3][3] = {
-  { 1.072879f, -0.003218f, 0.037015f },
-  { -0.003218f,  0.962937f,  0.104665f },
-  {  0.037015f,  0.104665f,  0.988078f }
+  { 1.774751f, -0.034780f, 0.053972f },
+  { -0.034780f,  1.640995f,  0.227938f },
+  {  0.053972f,  0.227938f,  1.733573f }
 };
 
 // เปิด/ปิดการใช้ Magneto calibration ในงานจริง

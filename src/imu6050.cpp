@@ -17,7 +17,7 @@
 static float accelBiasX = 0.0f, accelBiasY = 0.0f, accelBiasZ = 0.0f;
 static float accelScaleX = 1.0f, accelScaleY = 1.0f, accelScaleZ = 1.0f;
 
-static float gyroBiasX  = -0.021285f, gyroBiasY  = -0.005232f, gyroBiasZ  = 0.005263f;
+static float gyroBiasX  = -0.020918f, gyroBiasY  = 0.011192f, gyroBiasZ  = 0.010069f;
 
 // axis map (alignment)
 static axis_map3_t g_map = { 0,1,2, +1,+1,+1 }; // identity

@@ -19,7 +19,8 @@ static const mount_offset_t offsets[MOUNT_COUNT] = {
     // ตัวอย่าง: อยู่ขวา14cm
     [MOUNT_IMU_6050] = {  0.00f,  -0.14f,   0.00f }, 
     
-
+    [MOUNT_IMU_1775] = {  0.00f,   0.00f,   0.00f},
+    
 };
 
 const mount_offset_t* mount_get_config(mount_id_t id) {

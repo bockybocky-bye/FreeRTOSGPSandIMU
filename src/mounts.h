@@ -16,6 +16,7 @@ typedef enum {
 
   MOUNT_IMU_9250,     // ตัวหน้า (หรือตัวหลัก)
   MOUNT_IMU_6050,     // ตัวหลัง (หรือตัวรอง)  //ถ้ามีเสมอก็ใส่ MOUNT_IMU_AUX...
+  MOUNT_IMU_1775,
   MOUNT_COUNT
 } mount_id_t;
 

@@ -2,7 +2,7 @@
 #include <Wire.h>
 #include <math.h>
 
-#include "imu6050.h"   // <-- เพิ่ม
+#include "imu6050.h"   
 #include "imu9250.h"
 #include "GPS_ENU.h"
 #include "ahrs.h"
@@ -10,6 +10,7 @@
 #include "Quaternion.h"
 #include "mounts.h"
 #include "lever_arm.h"
+#include "kvh1775.h"   // <--- [NEW] เพิ่ม Driver KVH
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -32,6 +33,12 @@ static const int GPS_RX   = 16;
 static const int GPS_TX   = 17;
 static const uint32_t GPS_BAUD = 9600;
 
+// KVH1775 ใช้ UART2 (4, 5) <--- [NEW]
+static const int KVH_RX_PIN = 4;
+static const int KVH_TX_PIN = 5;
+#define KVH_SERIAL Serial2
+
+
 static const int IMU_HZ = 100;
 static const int LOG_HZ = 10;
 
@@ -52,6 +59,13 @@ typedef struct {
   uint8_t imu1_ok;
   float ax1, ay1, az1;
   float gx1, gy1, gz1;
+
+  // IMU2 = KVH1775  <--- [NEW]
+  uint8_t imu2_ok;
+  float ax2, ay2, az2;
+  float gx2, gy2, gz2;
+  float mx2, my2, mz2;
+  float temp2;
 
   // timing
   float dt;          // dt ของ loop นี้ (สำหรับ EKF/AHRS ถ้าจะใช้)
@@ -97,6 +111,13 @@ typedef struct {
   // +++ [เพิ่มตรงนี้] ตัวแปรสำหรับเก็บค่าที่แก้ Lever Arm แล้ว +++
   float imu0_acx, imu0_acy, imu0_acz; // Corrected 9250
   float imu1_acx, imu1_acy, imu1_acz; // Corrected 6050
+  float imu2_acx, imu2_acy, imu2_acz; // <--- [NEW] Corrected KVH 
+
+  // IMU2 (KVH)
+  float imu2_ax, imu2_ay, imu2_az;
+  float imu2_gx, imu2_gy, imu2_gz;
+  float imu2_mx, imu2_my, imu2_mz; // <--- [NEW] เพิ่ม Mag ตรงนี้
+  uint8_t imu2_ok;
 
   // raw from IMU0 for existing logs
   float ax, ay, az, gx, gy, gz;
@@ -125,18 +146,56 @@ static volatile FusionMode current_mode = MODE_AHRS;
 static const float DECLINATION_DEG = -0.6509f;
 
 // ACC calib (IMU0)
-static const float ACC0_BX = 0.631598f, ACC0_BY = 0.328748f, ACC0_BZ = -1.523107f;
-static const float ACC0_SX = 1.002661f, ACC0_SY = 1.003251f, ACC0_SZ = 0.987523f;
+static const float ACC0_BX = 0.746057, ACC0_BY = 0.155018f, ACC0_BZ = -2.317970f;
+static const float ACC0_SX = 1.003011f, ACC0_SY = 1.002525f, ACC0_SZ = 0.984282f;
 
 // ACC calib (IMU1)
-static const float ACC1_BX = -0.081551f, ACC1_BY = -0.059086f, ACC1_BZ = 0.014973f;
-static const float ACC1_SX = 1.002152f, ACC1_SY = 1.002208f, ACC1_SZ = 0.986796f;
+static const float ACC1_BX = 0.369749f, ACC1_BY = 0.073370f, ACC1_BZ = 0.421640f;
+static const float ACC1_SX = 1.000061f, ACC1_SY = 0.999472f, ACC1_SZ = 0.976314f;
+
+// ACC calib (IMU2)
+static const float ACC2_BX = -0.00031f, ACC2_BY = 0.02242f, ACC2_BZ = -0.00809f;
+static const float GYRO_BX = -0.3728f, GYRO_BY = -0.0004f, GYRO_BZ = -0.0004f;
+
+// ฟังก์ชันหาค่ากลาง (Median) จาก 3 ค่า
+// ช่วยตัด Noise แบบ Spike ได้ดีมาก โดยไม่ทำให้ข้อมูลช้าจนเกินไป
+static float get_median(float v1, float v2, float v3) {
+    float nums[3] = {v1, v2, v3};
+    // เรียงลำดับจากน้อยไปมาก (Bubble Sort 3 ตัว)
+    if (nums[0] > nums[1]) { float t=nums[0]; nums[0]=nums[1]; nums[1]=t; }
+    if (nums[1] > nums[2]) { float t=nums[1]; nums[1]=nums[2]; nums[2]=t; }
+    if (nums[0] > nums[1]) { float t=nums[0]; nums[0]=nums[1]; nums[1]=t; }
+    return nums[1]; // คืนค่าตัวกลาง
+}
+
+// Struct สำหรับเก็บประวัติ 3 ค่าล่าสุดของ KVH
+typedef struct {
+    float ax_buf[3], ay_buf[3], az_buf[3];
+    float gx_buf[3], gy_buf[3], gz_buf[3];
+    float mx_buf[3], my_buf[3], mz_buf[3];
+    uint8_t idx; // ตัวชี้ตำแหน่งปัจจุบัน (0, 1, 2)
+} kvh_history_t;
 
 
-// ===================== TASK: IMU0 and IMU1 =====================
+
+
+// ===================== TASK: IMU0 and IMU1 and IMU2=====================
 static void task_imu(void*) {
   Imu9250Data imu0;
   Imu6050Data imu1;
+
+  // ตัวแปรสำหรับ KVH
+  KVH1775Data kvh_raw;      // รับค่าดิบ
+  KVH1775Data kvh_clean;    // ค่าที่กรองแล้ว พร้อมส่ง
+  bool kvh_has_new = false; // flag บอกว่ารอบนี้มีของใหม่ไหม
+
+  // สร้าง Buffer เก็บประวัติ
+  kvh_history_t hist = {0};
+
+  // --- ตั้งค่า Limit การกรอง ---
+  // ถ้าค่า Accel เกิน 15G หรือ Gyro เกิน 2000deg/s ให้ถือว่าเป็น Error/Spike
+  const float SPIKE_LIMIT_G = 15.0f; 
+  const float SPIKE_LIMIT_RAD = 35.0f;
 
   uint32_t seq = 0;
   uint64_t prev_us = (uint64_t)esp_timer_get_time();
@@ -156,8 +215,63 @@ static void task_imu(void*) {
     bool ok1 = imu6050_read(imu1);
     uint64_t t_after_6050 = (uint64_t)esp_timer_get_time();
 
-    // dt อิงจากจุดเริ่มรอบต่อรอบ (เลือกใช้ t0_us หรือ t_after_6050 ก็ได้)
-    float dt = (t_after_6050 - prev_us) * 1e-6f;
+    // อ่าน KVH1775 (พร้อมระบบกรอง Spike)
+    while (Serial2.available()) {
+        if (kvh1775_read(kvh_raw)) {
+            
+            // --- ขั้นตอนที่ 1: แปลงหน่วย Accel เป็น g เพื่อเช็ค Limit ---
+            float acc_g_x = kvh_raw.ax / 9.80665f;
+            float acc_g_y = kvh_raw.ay / 9.80665f;
+            float acc_g_z = kvh_raw.az / 9.80665f;
+
+            // --- ขั้นตอนที่ 2: Sanity Check (ถีบค่าเว่อร์ทิ้ง) ---
+            if (fabs(acc_g_x) > SPIKE_LIMIT_G || 
+                fabs(acc_g_y) > SPIKE_LIMIT_G || 
+                fabs(acc_g_z) > SPIKE_LIMIT_G) {
+                // เจอ Spike! ข้ามรอบนี้ไปเลย ไม่บันทึก
+                continue; 
+            }
+
+            // --- ขั้นตอนที่ 3: บันทึกลง Buffer ---
+            hist.idx = (hist.idx + 1) % 3; // วน loop 0 -> 1 -> 2 -> 0
+
+            hist.ax_buf[hist.idx] = acc_g_x; // เก็บค่า g
+            hist.ay_buf[hist.idx] = acc_g_y;
+            hist.az_buf[hist.idx] = acc_g_z;
+
+            hist.gx_buf[hist.idx] = kvh_raw.gx;
+            hist.gy_buf[hist.idx] = kvh_raw.gy;
+            hist.gz_buf[hist.idx] = kvh_raw.gz;
+
+            hist.mx_buf[hist.idx] = kvh_raw.mx;
+            hist.my_buf[hist.idx] = kvh_raw.my;
+            hist.mz_buf[hist.idx] = kvh_raw.mz;
+
+            // --- ขั้นตอนที่ 4: คำนวณ Median (ค่ากลาง) ---
+            // Accel (หน่วย g)
+            kvh_clean.ax = get_median(hist.ax_buf[0], hist.ax_buf[1], hist.ax_buf[2]);
+            kvh_clean.ay = get_median(hist.ay_buf[0], hist.ay_buf[1], hist.ay_buf[2]);
+            kvh_clean.az = get_median(hist.az_buf[0], hist.az_buf[1], hist.az_buf[2]);
+
+            // Gyro
+            kvh_clean.gx = get_median(hist.gx_buf[0], hist.gx_buf[1], hist.gx_buf[2]);
+            kvh_clean.gy = get_median(hist.gy_buf[0], hist.gy_buf[1], hist.gy_buf[2]);
+            kvh_clean.gz = get_median(hist.gz_buf[0], hist.gz_buf[1], hist.gz_buf[2]);
+
+            // Mag
+            kvh_clean.mx = get_median(hist.mx_buf[0], hist.mx_buf[1], hist.mx_buf[2]);
+            kvh_clean.my = get_median(hist.my_buf[0], hist.my_buf[1], hist.my_buf[2]);
+            kvh_clean.mz = get_median(hist.mz_buf[0], hist.mz_buf[1], hist.mz_buf[2]);
+            
+            kvh_clean.temp = kvh_raw.temp; // Temp ไม่ต้องกรองก็ได้
+
+            kvh_has_new = true;
+        }
+    }
+
+    // คำนวณ dt
+    uint64_t t_now = (uint64_t)esp_timer_get_time();
+    float dt = (t_now - prev_us) * 1e-6f;
     prev_us = t0_us;
     if (dt <= 0.0f || dt > 0.1f) dt = 1.0f / IMU_HZ;
 
@@ -181,7 +295,30 @@ static void task_imu(void*) {
       m.gx1 = m.gy1 = m.gz1 = NAN;
     }
 
-    // skew: เวลาห่างระหว่างจบอ่าน 9250 กับจบอ่าน 6050 (บอกค่าใช้เวลาที่เพิ่มเข้ามา)
+    // IMU2 (KVH1775 - ใช้ค่า Clean ที่กรองแล้ว)
+    m.imu2_ok = kvh_has_new ? 1 : 0;
+    if (kvh_has_new) {
+       // ค่าใน kvh_clean.ax ถูกแปลงเป็น g มาแล้วตั้งแต่ตอนกรอง
+       m.ax2 = kvh_clean.ax * 9.80665f; 
+       m.ay2 = kvh_clean.ay * 9.80665f; 
+       m.az2 = kvh_clean.az * 9.80665f; 
+
+       m.gx2 = kvh_clean.gx;
+       m.gy2 = kvh_clean.gy;
+       m.gz2 = kvh_clean.gz;
+
+       m.mx2 = kvh_clean.mx;
+       m.my2 = kvh_clean.my;
+       m.mz2 = kvh_clean.mz;
+       
+       m.temp2 = kvh_clean.temp;
+    } else {
+       m.ax2 = m.ay2 = m.az2 = NAN;
+       m.gx2 = m.gy2 = m.gz2 = NAN;
+       m.mx2 = m.my2 = m.mz2 = NAN;
+    }
+
+    // skew: เวลาห่างระหว่างจบอ่าน 9250 กับจบอ่าน KVH1775 (บอกค่าใช้เวลาที่เพิ่มเข้ามา)
     int64_t skew = (int64_t)t_after_6050 - (int64_t)t_after_9250;
     if (skew >  2000000) skew =  2000000;
     if (skew < -2000000) skew = -2000000;
@@ -245,6 +382,7 @@ static void task_fusion(void*) {
   static FusionMode prev_mode = MODE_AHRS;
   const mount_offset_t* off_9250 = mount_get_config(MOUNT_IMU_9250);
   const mount_offset_t* off_6050 = mount_get_config(MOUNT_IMU_6050);
+  const mount_offset_t* off_kvh = mount_get_config(MOUNT_IMU_1775);
 
   FusionMode mode = current_mode;
   if (mode != prev_mode) {
@@ -298,35 +436,53 @@ static void task_fusion(void*) {
     float a1_center[3]; // ค่า 6050 ที่ย้ายมา Center เเล้ว
     // คำนวณ 9250 -> Center
     lever_arm_acc_to_ref_b(a0, g0, off_9250, a0_center);
-
-    float fused_a[3];
-    float fused_g[3];
-
-    // =================================================================
-    //  STEP 3: Sensor Fusion (รวม 9250 + 6050)
-    // =================================================================
     if (m.imu1_ok) {
         float a1[3] = {m.ax1, m.ay1, m.az1};
         float g1[3] = {m.gx1, m.gy1, m.gz1};
 
         // คำนวณ 6050 -> Center
         lever_arm_acc_to_ref_b(a1, g1, off_6050, a1_center);
+    }
+    // --- เตรียมข้อมูล KVH ---
+    float a2_center[3] = {0};
+    // เพิ่มตัวแปรสำหรับเก็บ Gyro ของ KVH
+    float g2_raw[3] = {0}; 
+    if (m.imu2_ok) {
+        float a2[3] = {m.ax2, m.ay2, m.az2};
+        g2_raw[0] = m.gx2; g2_raw[1] = m.gy2; g2_raw[2] = m.gz2;
+        // KVH: Acc ต้องแก้ Lever arm, ส่วน Gyro ถือว่าอยู่ Center เดียวกันหรือใกล้เคียงมาก
+        lever_arm_acc_to_ref_b(a2, g2_raw, off_kvh, a2_center);
+    }
+    // =================================================================
+    //  STEP 3: Sensor Fusion (รวม 9250 + 6050 + 1775) (Priority: KVH > Fusion > Single)
+    // =================================================================
+    float fused_a[3];
+    float fused_g[3];
 
-        // จับบวกกันหาร 2 (Weighted Average: 50/50)
+    if (m.imu2_ok) {
+        // [Primary] ใช้ KVH เป็นหลัก (High Precision)
+        // KVH Drift ต่ำมาก ไม่จำเป็นต้องผสมกับตัวอื่นที่เกรดต่ำกว่า
+        for(int i=0; i<3; i++) {
+            fused_a[i] = a2_center[i];
+            fused_g[i] = g2_raw[i]; 
+        }
+    } 
+    else if (m.imu1_ok) {
+        // [Backup 1] ถ้า KVH ตาย -> ใช้ 9250 ผสม 6050
+        float g1[3] = {m.gx1, m.gy1, m.gz1};
         for(int i=0; i<3; i++) {
             fused_a[i] = (a0_center[i] + a1_center[i]) * 0.5f;
             fused_g[i] = (g0[i] + g1[i]) * 0.5f;
         }
-    } else {
-        // ถ้า 6050 พัง หรืออ่านไม่ได้ ให้ใช้ 9250 ตัวเดียว (Fail-safe)
+    } 
+    else {
+        // [Backup 2] ถ้าเหลือตัวเดียว
         for(int i=0; i<3; i++) {
             fused_a[i] = a0_center[i];
             fused_g[i] = g0[i];
-
-            a1_center[i] = 0.0f;
         }
     }
-
+    
     FusionMode mode = current_mode;
 
     // --- Mode Change Logic (Re-Align Yaw) ---
@@ -367,6 +523,12 @@ static void task_fusion(void*) {
     s.imu1_ok = m.imu1_ok;
     s.imu1_ax = m.ax1; s.imu1_ay = m.ay1; s.imu1_az = m.az1;
     s.imu1_gx = m.gx1; s.imu1_gy = m.gy1; s.imu1_gz = m.gz1;
+
+    // IMU2 (KVH)
+    s.imu2_ok = m.imu2_ok;
+    s.imu2_ax = m.ax2; s.imu2_ay = m.ay2; s.imu2_az = m.az2;
+    s.imu2_gx = m.gx2; s.imu2_gy = m.gy2; s.imu2_gz = m.gz2;
+    s.imu2_mx = m.mx2; s.imu2_my = m.my2; s.imu2_mz = m.mz2; // ส่ง Mag ด้วย
 
     // +++ [เพิ่มตรงนี้] ส่งค่า Lever Arm Corrected ออกไป +++
     s.imu0_acx = a0_center[0]; 
@@ -503,6 +665,20 @@ static void task_fusion(void*) {
       s.vel_U = ekf.v[2];
 
       s.imu_skew_us = m.skew_us;
+      // ส่งค่า Lever Arm Corrected ออกไป (เพิ่มของ KVH)
+      s.imu0_acx = a0_center[0]; s.imu0_acy = a0_center[1]; s.imu0_acz = a0_center[2];
+      
+      if (m.imu1_ok) {
+          s.imu1_acx = a1_center[0]; s.imu1_acy = a1_center[1]; s.imu1_acz = a1_center[2];
+      } else {
+          s.imu1_acx = s.imu1_acy = s.imu1_acz = NAN;
+      } 
+
+      if (m.imu2_ok) { // <--- [NEW]
+          s.imu2_acx = a2_center[0]; s.imu2_acy = a2_center[1]; s.imu2_acz = a2_center[2];
+      } else {
+          s.imu2_acx = s.imu2_acy = s.imu2_acz = NAN;
+      }
 
 
       // --- [NEW] ฝากค่า GPS ไปโชว์ด้วย ---
@@ -543,52 +719,44 @@ static void task_logger(void*) {
                  s.roll_deg, s.pitch_deg, s.yaw_deg, s.gps_fix, s.gps_origin);
       }
       else if (s.mode == MODE_IMU){
-        // --- IMU compare mode ---
-        if (s.imu1_ok && !isnan(s.imu1_ax)) {
-          float a0n = sqrtf(s.imu0_ax*s.imu0_ax + s.imu0_ay*s.imu0_ay + s.imu0_az*s.imu0_az);
-          float a1n = sqrtf(s.imu1_ax*s.imu1_ax + s.imu1_ay*s.imu1_ay + s.imu1_az*s.imu1_az);
-          float dot = s.imu0_ax*s.imu1_ax + s.imu0_ay*s.imu1_ay + s.imu0_az*s.imu1_az;
-          float cosang = dot / (a0n*a1n + 1e-6f);
+        // --- IMU Compare Mode (3 Sensors) ---
+        ESP_LOGI(TAG_IMU, "=== IMU COMPARISON (Raw & Corrected) ===");
+        
+        // 1. MPU-9250
+        float a0n = sqrtf(s.imu0_ax*s.imu0_ax + s.imu0_ay*s.imu0_ay + s.imu0_az*s.imu0_az);
+        ESP_LOGI(TAG_IMU, "[9250] RAW: %5.2f %5.2f %5.2f (|a|=%.2f) | Gyro: %6.3f %6.3f %6.3f",
+                 s.imu0_ax, s.imu0_ay, s.imu0_az, a0n,
+                 s.imu0_gx, s.imu0_gy, s.imu0_gz);
 
-          ESP_LOGI(TAG_IMU,
-            "A0(9250)=%.2f %.2f %.2f |a0|=%.2f  ||  A1(6050)=%.2f %.2f %.2f |a1|=%.2f  cos=%.3f",
-            s.imu0_ax, s.imu0_ay, s.imu0_az, a0n,
-            s.imu1_ax, s.imu1_ay, s.imu1_az, a1n,
-            cosang
-          );
-
-          ESP_LOGI(TAG_IMU,
-            "G0(9250)=%.3f %.3f %.3f  ||  G1(6050)=%.3f %.3f %.3f",
-            s.imu0_gx, s.imu0_gy, s.imu0_gz,
-            s.imu1_gx, s.imu1_gy, s.imu1_gz
-          );
-          ESP_LOGI(TAG_IMU, "skew_us = %d (%.2f ms)",
-          (int)s.imu_skew_us, (double)s.imu_skew_us/1000.0);
-
-          // ---- 3. Lever-arm Corrected Compare (Center) ----
-          // สำคัญ! ดูว่าค่าที่แก้ระยะแล้ว มันตรงกันมากขึ้นไหม
-          if (s.imu1_ok && !isnan(s.imu0_acx) && !isnan(s.imu1_acx)) {
-            float c0n = sqrtf(s.imu0_acx*s.imu0_acx + s.imu0_acy*s.imu0_acy + s.imu0_acz*s.imu0_acz);
-            float c1n = sqrtf(s.imu1_acx*s.imu1_acx + s.imu1_acy*s.imu1_acy + s.imu1_acz*s.imu1_acz);
-            float dotc = s.imu0_acx*s.imu1_acx + s.imu0_acy*s.imu1_acy + s.imu0_acz*s.imu1_acz;
-            float cosc = dotc / (c0n*c1n + 1e-6f);
-
-            ESP_LOGI(TAG_IMU,
-              "A_CTR | IMU0:%.2f %.2f %.2f |%.2f|  ||  IMU1:%.2f %.2f %.2f |%.2f|  cos=%.3f",
-              s.imu0_acx, s.imu0_acy, s.imu0_acz, c0n,
-              s.imu1_acx, s.imu1_acy, s.imu1_acz, c1n,
-              cosc
-            );
-          } else {
-             ESP_LOGW(TAG_IMU, "A_CTR | Waiting for IMU1 or valid data...");
-          }
-
-          // โชว์ GPS state สั้น ๆ เผื่อดูว่ามีผลรบกวนไหม
-          ESP_LOGI(TAG_IMU, "GPS Fix:%d Org:%d | E,N=%.1f,%.1f | vE,vN=%.2f,%.2f",
-                   s.gps_fix, s.gps_origin, s.gps_E, s.gps_N, s.gps_vE, s.gps_vN);
+        // 2. MPU-6050
+        if (s.imu1_ok) {
+            float a1n = sqrtf(s.imu1_ax*s.imu1_ax + s.imu1_ay*s.imu1_ay + s.imu1_az*s.imu1_az);
+            ESP_LOGI(TAG_IMU, "[6050] RAW: %5.2f %5.2f %5.2f (|a|=%.2f) | Gyro: %6.3f %6.3f %6.3f",
+                     s.imu1_ax, s.imu1_ay, s.imu1_az, a1n,
+                     s.imu1_gx, s.imu1_gy, s.imu1_gz);
         } else {
-          ESP_LOGW(TAG_IMU, "No IMU6050 data yet");
+            ESP_LOGW(TAG_IMU, "[6050] Disconnected");
         }
+
+        // 3. KVH-1775
+        if (s.imu2_ok) {
+            float a2n = sqrtf(s.imu2_ax*s.imu2_ax + s.imu2_ay*s.imu2_ay + s.imu2_az*s.imu2_az);
+            ESP_LOGI(TAG_IMU, "[KVH ] RAW: %5.2f %5.2f %5.2f (|a|=%.2f) | Gyro: %6.3f %6.3f %6.3f",
+                     s.imu2_ax, s.imu2_ay, s.imu2_az, a2n,
+                     s.imu2_gx, s.imu2_gy, s.imu2_gz);
+        } else {
+            ESP_LOGW(TAG_IMU, "[KVH ] Waiting Data...");
+        }
+
+        // --- Compare Corrected (Center) Acceleration ---
+        // ส่วนนี้สำคัญมาก: ดูว่าเมื่อย้ายทุกตัวมาที่ Center แล้ว ค่าตรงกันไหม
+        ESP_LOGI(TAG_IMU, "--- Center Accel (Lever-Arm Corrected) ---");
+        ESP_LOGI(TAG_IMU, "9250: %5.2f %5.2f %5.2f", s.imu0_acx, s.imu0_acy, s.imu0_acz);
+        
+        if (s.imu1_ok) ESP_LOGI(TAG_IMU, "6050: %5.2f %5.2f %5.2f", s.imu1_acx, s.imu1_acy, s.imu1_acz);
+        if (s.imu2_ok) ESP_LOGI(TAG_IMU, "KVH : %5.2f %5.2f %5.2f", s.imu2_acx, s.imu2_acy, s.imu2_acz);
+        
+        ESP_LOGI(TAG_IMU, "------------------------------------------");
       } 
       else { 
         // MODE_EKF : แสดงผลเทียบกันชัดๆ
@@ -622,6 +790,7 @@ void setup() {
 
   imu9250_init();
   imu6050_init();
+  kvh1775_init(&KVH_SERIAL, KVH_RX_PIN, KVH_TX_PIN);
   
   axis_map3_t map9250 = { 0, 1, 2, +1, +1, +1 };
   imu9250_set_axis_map(map9250);
@@ -632,6 +801,7 @@ void setup() {
 
   imu9250_set_accel_calibration(ACC0_BX, ACC0_BY, ACC0_BZ, ACC0_SX, ACC0_SY, ACC0_SZ);
   imu6050_set_accel_calibration(ACC1_BX, ACC1_BY, ACC1_BZ, ACC1_SX, ACC1_SY, ACC1_SZ);
+  kvh1775_set_bias(GYRO_BX, GYRO_BY, GYRO_BZ, ACC2_BX, ACC2_BY, ACC2_BZ);
 
   gps_enu_init(&gps);
   gps_enu_begin(&gps, GPS_UART, GPS_BAUD, GPS_RX, GPS_TX);
@@ -644,7 +814,7 @@ void setup() {
   xTaskCreatePinnedToCore(task_imu,    "IMU",  4096,  NULL, 5, NULL, 1);
   xTaskCreatePinnedToCore(task_fusion, "FUS",  16384, NULL, 4, NULL, 1);
   xTaskCreatePinnedToCore(task_gps,    "GPS",  4096,  NULL, 3, NULL, 0);
-  xTaskCreatePinnedToCore(task_logger, "LOG",  4096,  NULL, 2, NULL, 0);
+  xTaskCreatePinnedToCore(task_logger, "LOG",  6144,  NULL, 2, NULL, 0);
 
   Serial.println("SYSTEM READY: a=AHRS, k=EKF, r=RAW, i=IMU_TEST,o=Origin, c=ClearOrigin");
 }
