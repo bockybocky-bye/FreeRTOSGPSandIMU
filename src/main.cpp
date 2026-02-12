@@ -704,7 +704,7 @@ static void task_fusion(void*) {
         if (millis() - t_last_correction >= 100) { 
             t_last_correction = millis();
 
-            float mag_yaw = atan2f(fused_m[1], fused_m[0]); 
+            float mag_yaw = atan2f(m.my2, m.mx2); 
             mag_yaw += (DECLINATION_DEG * 0.0174533f);
             
             // *** ปรับ Offset ตรงนี้ตามการติดตั้งจริง ***
@@ -895,7 +895,7 @@ void setup() {
   axis_map3_t map6050 = { 0, 1, 2, +1, +1, +1 };
   imu6050_set_axis_map(map6050);
 
-  axis_map3_t mapKVH = { 0, 1, 2 , +1, +1, +1 };
+  axis_map3_t mapKVH = { 0, 1, 2 , -1, -1, +1 };
   kvh1775_set_axis_map(mapKVH);
 
   imu9250_set_accel_calibration(ACC0_BX, ACC0_BY, ACC0_BZ, ACC0_SX, ACC0_SY, ACC0_SZ);
