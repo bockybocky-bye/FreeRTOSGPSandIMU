@@ -519,6 +519,7 @@ static void task_fusion(void*) {
     // IMU0 = 9250
     s.imu0_ax = m.ax0; s.imu0_ay = m.ay0; s.imu0_az = m.az0;
     s.imu0_gx = m.gx0; s.imu0_gy = m.gy0; s.imu0_gz = m.gz0;
+    s.imu0_mx = m.mx0; s.imu0_my = m.my0; s.imu0_mz = m.mz0;
 
     // IMU1 = 6050
     s.imu1_ok = m.imu1_ok;
@@ -756,6 +757,22 @@ static void task_logger(void*) {
         
         if (s.imu1_ok) ESP_LOGI(TAG_IMU, "6050: %5.2f %5.2f %5.2f", s.imu1_acx, s.imu1_acy, s.imu1_acz);
         if (s.imu2_ok) ESP_LOGI(TAG_IMU, "KVH : %5.2f %5.2f %5.2f", s.imu2_acx, s.imu2_acy, s.imu2_acz);
+
+        ESP_LOGI(TAG_IMU, "--- Magnetometer Compare ---");
+        
+        // 1. Mag 9250
+        float m0n = sqrtf(s.imu0_mx*s.imu0_mx + s.imu0_my*s.imu0_my + s.imu0_mz*s.imu0_mz);
+        ESP_LOGI(TAG_IMU, "[9250] Mag: %6.2f %6.2f %6.2f (|m|=%.2f)", 
+                 s.imu0_mx, s.imu0_my, s.imu0_mz, m0n);
+
+        // 2. Mag KVH
+        if (s.imu2_ok) {
+            float m2n = sqrtf(s.imu2_mx*s.imu2_mx + s.imu2_my*s.imu2_my + s.imu2_mz*s.imu2_mz);
+            ESP_LOGI(TAG_IMU, "[KVH ] Mag: %6.2f %6.2f %6.2f (|m|=%.2f)", 
+                     s.imu2_mx, s.imu2_my, s.imu2_mz, m2n);
+        } else {
+            ESP_LOGI(TAG_IMU, "[KVH ] Mag: No Data");
+        }
         
         ESP_LOGI(TAG_IMU, "------------------------------------------");
       } 
@@ -797,7 +814,7 @@ void setup() {
   imu9250_set_axis_map(map9250);
 
   
-  axis_map3_t map6050 = { 0, 1, 2, +1, +1, +1 };
+  axis_map3_t map6050 = { 0, 1, 2, -1, +1, +1 };
   imu6050_set_axis_map(map6050);
 
   axis_map3_t mapKVH = { 0, 1, 2 , +1, +1, +1 };
@@ -818,7 +835,7 @@ void setup() {
   xTaskCreatePinnedToCore(task_imu,    "IMU",  4096,  NULL, 5, NULL, 1);
   xTaskCreatePinnedToCore(task_fusion, "FUS",  16384, NULL, 4, NULL, 1);
   xTaskCreatePinnedToCore(task_gps,    "GPS",  4096,  NULL, 3, NULL, 0);
-  xTaskCreatePinnedToCore(task_logger, "LOG",  6144,  NULL, 2, NULL, 0);
+  xTaskCreatePinnedToCore(task_logger, "LOG",  10240,  NULL, 2, NULL, 0);
 
   Serial.println("SYSTEM READY: a=AHRS, k=EKF, r=RAW, i=IMU_TEST,o=Origin, c=ClearOrigin");
 }
