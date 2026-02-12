@@ -672,7 +672,7 @@ static void task_fusion(void*) {
         s.pos_E = s.pos_N = s.pos_U = 0;
     }
     else if (mode == MODE_AHRS) {
-        ahrs_update(&ahrs, m.gx0, m.gy0, m.gz0, m.ax0, m.ay0, m.az0, m.mx0, m.my0, m.mz0, m.dt);
+        ahrs_update(&ahrs, virt_g[0], m.gy2, m.gz2, m.ax2, m.ay2, m.az2, m.mx2, m.my2, m.mz2, m.dt);
         ahrs_get_rpy_deg(&ahrs, DECLINATION_DEG, &s.roll_deg, &s.pitch_deg, &s.yaw_deg);
     }
     else { // MODE_EKF
