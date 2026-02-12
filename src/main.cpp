@@ -105,6 +105,7 @@ typedef struct {
 
     // --- RAW IMU compare (IMU0=9250, IMU1=6050) ---
   float imu0_ax, imu0_ay, imu0_az, imu0_gx, imu0_gy, imu0_gz;
+  float imu0_mx, imu0_my, imu0_mz; 
   float imu1_ax, imu1_ay, imu1_az, imu1_gx, imu1_gy, imu1_gz;
   uint8_t imu1_ok;
 
