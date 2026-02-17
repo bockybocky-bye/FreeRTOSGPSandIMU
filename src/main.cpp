@@ -194,34 +194,26 @@ static void task_imu(void*) {
   Imu9250Data imu0;
   Imu6050Data imu1;
 
-  // KVH
   KVH1775Data kvh_raw;
   KVH1775Data kvh_last_good;
   bool kvh_has_new = false;
 
-  // ---- KVH frame config ----
-  const int FRAME_BYTES = 38;                // ต้องตรงกับ driver
-  const int KEEP_FRAMES = 2;                 // เก็บท้ายไว้กี่เฟรม
-  const int BACKLOG_LIMIT_FRAMES = 8;        // เกินนี้ flush แรงๆ
-  const int KEEP_BYTES = KEEP_FRAMES * FRAME_BYTES;
+  // ====== Config ======
+  const int FRAME_BYTES = 38;          // ต้องตรงกับ driver
+  const int KEEP_FRAMES = 2;           // เหลือไว้ท้าย ๆ 1-2 เฟรม
+  const int BACKLOG_LIMIT_FRAMES = 8;  // เกินนี้ flush
+  const int MAX_READ_FRAMES = 2;       // อ่านจริง ๆ ต่อรอบไม่เกิน 2 เฟรม
 
-  // time budget ต่อรอบ (สำคัญมาก ลดหน่วง)
-  // 100Hz => 10ms/รอบ, ให้ KVH ใช้ไม่เกิน ~1.5ms
-  const uint64_t KVH_BUDGET_US = 1500;
-
-  // sanity limits
   const float SPIKE_LIMIT_G   = 15.0f;
   const float SPIKE_LIMIT_RAD = 35.0f;
 
   uint32_t seq = 0;
   uint64_t prev_us = (uint64_t)esp_timer_get_time();
 
-  // เก็บ “เฟรมล่าสุดตลอดกาล” เพื่อคำนวณ age ได้แม้รอบนี้ไม่มีเฟรมใหม่
-  static uint64_t kvh_last_frame_us = 0;
-
   TickType_t lastWake = xTaskGetTickCount();
   const TickType_t period = pdMS_TO_TICKS(1000 / IMU_HZ);
 
+  // timing report
   static uint32_t t_report = 0;
   static uint32_t max_loop_us = 0;
 
@@ -237,74 +229,66 @@ static void task_imu(void*) {
     bool ok1 = imu6050_read(imu1);
     uint64_t t_after_6050 = (uint64_t)esp_timer_get_time();
 
-    // ----- KVH timing/metrics -----
-    uint64_t t_after_kvh = t_after_6050;
-    uint64_t kvh_frame_us = 0;
+    // ----- KVH metrics -----
+    uint64_t t_after_kvh = t_after_6050;   // default
+    uint16_t backlog_before = 0;
+    uint16_t backlog_after  = 0;
+    uint32_t kvh_latency_us = 0;           // latency ภายในรอบนี้ (t_after_kvh - t_start_us)
 
-    // backlog (ของจริงเป็น bytes) + frames เป็น estimate
-    int backlog_bytes0 = Serial2.available();
-    uint16_t backlog_frames = (backlog_bytes0 > 0) ? (uint16_t)(backlog_bytes0 / FRAME_BYTES) : 0;
+    // 0) backlog before
+    int avail0 = Serial2.available();
+    if (avail0 < 0) avail0 = 0;
+    backlog_before = (uint16_t)(avail0 / FRAME_BYTES);
 
-    // 1) ถ้า backlog เยอะมาก: ทิ้งให้เหลือแค่ท้ายๆ (ไม่พยายามทิ้งเป็น 38*n)
-    if (backlog_bytes0 > (BACKLOG_LIMIT_FRAMES * FRAME_BYTES)) {
-      int drop = backlog_bytes0 - KEEP_BYTES;
-      while (drop-- > 0 && Serial2.available() > 0) {
+    // 1) flush ถ้า backlog เยอะ -> ทิ้งเป็นจำนวนเต็มของเฟรม ให้เหลือ KEEP_FRAMES
+    if (backlog_before > BACKLOG_LIMIT_FRAMES) {
+      int frames_drop = (int)backlog_before - KEEP_FRAMES;
+      if (frames_drop < 0) frames_drop = 0;
+      int bytes_drop = frames_drop * FRAME_BYTES;
+
+      while (bytes_drop-- > 0 && Serial2.available() > 0) {
         Serial2.read();
       }
     }
 
-    // 2) Resync แบบจำกัดรอบ: ถ้าเจอ garbage จะไม่ติด loop นาน
-    //    (ถ้าคุณรู้ byte header จริงของ KVH ให้เช็คกับ peek จะเร็วขึ้นอีก)
-    int resync_steps = 0;
-    while (Serial2.available() >= FRAME_BYTES && resync_steps < 64) {
+    // 2) อ่านแบบคุมจำนวนเฟรม/รอบ เพื่อไม่ให้รอบนี้ยาว
+    int frames_read = 0;
+    while (Serial2.available() >= FRAME_BYTES && frames_read < MAX_READ_FRAMES) {
       if (kvh1775_read(kvh_raw)) {
+        // sanity check เร็ว ๆ
         float acc_g_x = kvh_raw.ax / 9.80665f;
         float acc_g_y = kvh_raw.ay / 9.80665f;
         float acc_g_z = kvh_raw.az / 9.80665f;
 
-        if (fabs(acc_g_x) > SPIKE_LIMIT_G || fabs(acc_g_y) > SPIKE_LIMIT_G || fabs(acc_g_z) > SPIKE_LIMIT_G ||
-            fabs(kvh_raw.gx) > SPIKE_LIMIT_RAD || fabs(kvh_raw.gy) > SPIKE_LIMIT_RAD || fabs(kvh_raw.gz) > SPIKE_LIMIT_RAD) {
-          // เฟรมนี้ไม่ดี -> ลองอ่านต่อ
+        if (fabs(acc_g_x) > SPIKE_LIMIT_G ||
+            fabs(acc_g_y) > SPIKE_LIMIT_G ||
+            fabs(acc_g_z) > SPIKE_LIMIT_G ||
+            fabs(kvh_raw.gx) > SPIKE_LIMIT_RAD ||
+            fabs(kvh_raw.gy) > SPIKE_LIMIT_RAD ||
+            fabs(kvh_raw.gz) > SPIKE_LIMIT_RAD) {
+          // bad frame -> ข้าม แต่ยังนับว่าอ่านไป 1 เฟรม (กันวนไม่จบ)
+          frames_read++;
           continue;
         }
 
-        // เฟรมดี
         kvh_last_good = kvh_raw;
         kvh_has_new = true;
-        kvh_frame_us = (uint64_t)esp_timer_get_time();
-        kvh_last_frame_us = kvh_frame_us;
-        t_after_kvh = kvh_frame_us;
-        break;
+        t_after_kvh = (uint64_t)esp_timer_get_time();
+        frames_read++;
       } else {
+        // resync: ทิ้ง 1 byte
         Serial2.read();
-        resync_steps++;
       }
     }
 
-    // 3) Latest-only ภายใน budget: ดูดเพิ่มอีกนิดเพื่อให้ได้ “เฟรมใหม่กว่า” ถ้ามี
-    while (Serial2.available() >= FRAME_BYTES &&
-           ((uint64_t)esp_timer_get_time() - t_after_6050) < KVH_BUDGET_US) {
+    // backlog after (หลัง flush + read)
+    int avail1 = Serial2.available();
+    if (avail1 < 0) avail1 = 0;
+    backlog_after = (uint16_t)(avail1 / FRAME_BYTES);
 
-      if (!kvh1775_read(kvh_raw)) {
-        Serial2.read();
-        continue;
-      }
-
-      float acc_g_x = kvh_raw.ax / 9.80665f;
-      float acc_g_y = kvh_raw.ay / 9.80665f;
-      float acc_g_z = kvh_raw.az / 9.80665f;
-
-      if (fabs(acc_g_x) > SPIKE_LIMIT_G || fabs(acc_g_y) > SPIKE_LIMIT_G || fabs(acc_g_z) > SPIKE_LIMIT_G ||
-          fabs(kvh_raw.gx) > SPIKE_LIMIT_RAD || fabs(kvh_raw.gy) > SPIKE_LIMIT_RAD || fabs(kvh_raw.gz) > SPIKE_LIMIT_RAD) {
-        continue;
-      }
-
-      kvh_last_good = kvh_raw;
-      kvh_has_new = true;
-      kvh_frame_us = (uint64_t)esp_timer_get_time();
-      kvh_last_frame_us = kvh_frame_us;
-      t_after_kvh = kvh_frame_us;
-    }
+    // latency within this loop (meaningful)
+    if (t_after_kvh >= t_start_us) kvh_latency_us = (uint32_t)(t_after_kvh - t_start_us);
+    else kvh_latency_us = 0;
 
     // ----- dt -----
     float dt = (t_start_us - prev_us) * 1e-6f;
@@ -345,40 +329,33 @@ static void task_imu(void*) {
       m.temp2 = NAN;
     }
 
-    // skew: เวลาเพิ่มจากการอ่าน KVH เทียบกับจบอ่าน 9250
+    // skew: (เวลาหลัง KVH - หลัง 9250)
     int64_t skew = (int64_t)t_after_kvh - (int64_t)t_after_9250;
     if (skew >  2000000) skew =  2000000;
     if (skew < -2000000) skew = -2000000;
     m.skew_us = (int32_t)skew;
 
     // metrics
-    m.kvh_backlog_frames = backlog_frames;
-
-    // age: ถ้ามี last frame มาก่อน ให้คำนวณอายุเสมอ (จะเห็นค้างจริงเวลา KVH หาย)
-    if (kvh_last_frame_us > 0) {
-      int64_t age = (int64_t)t_start_us - (int64_t)kvh_last_frame_us;
-      if (age < 0) age = 0;
-      if (age > 2000000) age = 2000000;
-      m.kvh_age_us = (int32_t)age;
-    } else {
-      m.kvh_age_us = -1;
-    }
+    m.kvh_backlog_frames = backlog_after;      // ใช้ AFTER จะสะท้อนว่าตามทันไหม
+    m.kvh_age_us = kvh_has_new ? (int32_t)kvh_latency_us : -1; // latency ภายในรอบนี้
 
     if (qImu) xQueueOverwrite(qImu, &m);
 
-    // ===== ใส่ตรงนี้ (ก่อน Delay) =====
-    uint32_t loop_us = (uint32_t)(esp_timer_get_time() - t_start_us);
+    // ---- timing report (max loop) ----
+    uint32_t loop_us = (uint32_t)((uint64_t)esp_timer_get_time() - t_start_us);
     if (loop_us > max_loop_us) max_loop_us = loop_us;
 
     if (millis() - t_report >= 1000) {
       t_report = millis();
-      ESP_LOGI("imu-timing", "task_imu loop max = %u us", max_loop_us);
+      ESP_LOGI("imu-timing", "loop_max=%u us | kvh_backlog=%u | kvh_lat=%d us",
+               max_loop_us, (unsigned)m.kvh_backlog_frames, (int)m.kvh_age_us);
       max_loop_us = 0;
     }
-    // ===================================
+
     vTaskDelayUntil(&lastWake, period);
   }
 }
+
 
 
 
@@ -734,7 +711,7 @@ static void task_fusion(void*) {
         s.pos_E = s.pos_N = s.pos_U = 0;
     }
     else if (mode == MODE_AHRS) {
-        ahrs_update(&ahrs, fused_g[0], fused_g[1], fused_g[2], fused_a[0], fused_a[1], fused_a[2], fused_m[0], fused_m[1], fused_m[2], m.dt);
+        ahrs_update(&ahrs, fused_g[0], fused_g[1], fused_g[2], fused_a[0], fused_a[1], fused_a[2],fused_m[0], fused_m[1], fused_m[2], m.dt);
         ahrs_get_rpy_deg(&ahrs, DECLINATION_DEG, &s.roll_deg, &s.pitch_deg, &s.yaw_deg);
     }
     else { // MODE_EKF
@@ -763,7 +740,7 @@ static void task_fusion(void*) {
 
         // 3. Heading & Height Constraint
         static uint32_t t_last_correction = 0;
-        if (millis() - t_last_correction >= 100) { 
+        if (millis() - t_last_correction >= 10) {  // 20 ms 50 Hz
             t_last_correction = millis();
 
             float mag_yaw = atan2f(fused_m[1], fused_m[0]); 
@@ -776,7 +753,7 @@ static void task_fusion(void*) {
             if (mag_yaw > M_PI)  mag_yaw -= 2*M_PI;
             if (mag_yaw < -M_PI) mag_yaw += 2*M_PI;
 
-            eskf15_update_heading(&ekf, mag_yaw, 0.5f); 
+            eskf15_update_heading(&ekf, mag_yaw, 0.25f); 
             eskf15_update_height_constraint(&ekf, 0.0f, 0.2f);
         }
 
@@ -979,10 +956,10 @@ void setup() {
   qCmd   = xQueueCreate(8, sizeof(sys_cmd_t));
   qState = xQueueCreate(1, sizeof(state_msg_t));
 
-  xTaskCreatePinnedToCore(task_imu,    "IMU",  4096,  NULL, 5, NULL, 1);
-  xTaskCreatePinnedToCore(task_fusion, "FUS",  16384, NULL, 4, NULL, 1);
+  xTaskCreatePinnedToCore(task_imu,    "IMU",  6144,  NULL, 6, NULL, 1); // cpre1
+  xTaskCreatePinnedToCore(task_fusion, "FUS",  16384, NULL, 4, NULL, 0);
   xTaskCreatePinnedToCore(task_gps,    "GPS",  4096,  NULL, 3, NULL, 0);
-  xTaskCreatePinnedToCore(task_logger, "LOG",  10240,  NULL, 2, NULL, 0);
+  xTaskCreatePinnedToCore(task_logger, "LOG",  8192,  NULL, 2, NULL, 0);
 
   Serial.println("SYSTEM READY: a=AHRS, k=EKF, r=RAW, i=IMU_TEST,o=Origin, c=ClearOrigin");
 }

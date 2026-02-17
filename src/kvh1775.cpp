@@ -71,6 +71,7 @@ static void apply_rotation(float R[3][3], float *x, float *y, float *z) {
 
 void kvh1775_init(HardwareSerial* serialPort, int rx_pin, int tx_pin) {
     _kvhSerial = serialPort;
+    
     _kvhSerial->begin(KVH_BAUDRATE, SERIAL_8N1, rx_pin, tx_pin);
     memset(&_lastData, 0, sizeof(_lastData));
 }
