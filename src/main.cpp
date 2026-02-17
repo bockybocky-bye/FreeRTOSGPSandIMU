@@ -383,7 +383,7 @@ static void task_gps(void*) {
 // ค่า Config การตรวจสอบ
 const int   ERROR_PERSIST_LIMIT = 30;   // ผิดติดต่อกัน 30 cycles (~0.3 วิ) ถึงจะฟันธงว่าพัง
 const float THRESH_ACC_G        = 0.5f; // Accel ต่างกันเกิน 0.5g (ถือว่าเยอะนะ แต่กัน False Alarm จาก Vibration)
-const float THRESH_GYRO_RAD     = 0.3f; // Gyro ต่างกันเกิน 0.3 rad/s (~17 องศา/วิ)
+const float THRESH_GYRO_RAD     = 0.1f; // Gyro ต่างกันเกิน 0.1 rad/s (~5.73 องศา/วิ)
 
 // Struct เก็บสถานะสุขภาพของ 1 แกน
 typedef struct {
@@ -567,26 +567,38 @@ static void task_fusion(void*) {
     }
 
     // =================================================================
-    //  STEP 3: MAG SELECTION (Norm Check) [NEW]
+    //  STEP 3: MAG SELECTION (Physically Plausible Check)
     // =================================================================
     float fused_m[3];
-    float m0_norm = sqrtf(m.mx0*m.mx0 + m.my0*m.my0 + m.mz0*m.mz0);
     bool use_kvh_mag = false;
-
+    
+    // ค่าสนามแม่เหล็กประเทศไทย ~45 uT 
+    // เราให้ Range กว้างๆ หน่อย เผื่อรถมีเหล็กเยอะ (Soft iron)
+    const float MAG_MIN_UT = 20.0f;  // ต่ำกว่านี้คือผิดปกติ (หรือสายขาด)
+    const float MAG_MAX_UT = 80.0f;  // สูงกว่านี้คือเจอแม่เหล็กกวน
+    
     if (kvh_avail) {
         float m2_norm = sqrtf(m.mx2*m.mx2 + m.my2*m.my2 + m.mz2*m.mz2);
-        // เช็คว่า Norm ต่างกันไม่เกิน 20uT และอยู่ในช่วงที่เป็นไปได้ (20-80uT)
-        if (fabs(m2_norm - m0_norm) < 20.0f && (m2_norm > 20.0f && m2_norm < 80.0f)) {
+        
+        // เช็คเเค่ว่า KVH "สุขภาพดี" ตามหลักฟิสิกส์ไหม
+        // (ไม่ต้องเอาไปลบกับ m0_norm เพราะเราไม่ชัวร์ว่า m0 ถูกไหม)
+        if (m2_norm > MAG_MIN_UT && m2_norm < MAG_MAX_UT) {
              use_kvh_mag = true;
         }
     }
-
+    // การเลือกใช้ค่า
     if (use_kvh_mag) {
-        fused_m[0] = m.mx2; fused_m[1] = m.my2; fused_m[2] = m.mz2;
+        // พระเอก (KVH) ปกติ -> ใช้พระเอก
+        fused_m[0] = m.mx2; 
+        fused_m[1] = m.my2; 
+        fused_m[2] = m.mz2;
     } else {
-        fused_m[0] = m.mx0; fused_m[1] = m.my0; fused_m[2] = m.mz0;
+        // พระเอกป่วย -> จำใจใช้ตัวแสดงแทน (MPU9250)
+        // ข้อควรระวัง: ถ้า KVH โดนกวน MPU ก็มักจะโดนด้วย แต่ก็ดีกว่าไม่มีข้อมูล
+        fused_m[0] = m.mx0; 
+        fused_m[1] = m.my0; 
+        fused_m[2] = m.mz0;
     }
-    
     FusionMode mode = current_mode;
 
     // --- Mode Change Logic (Re-Align Yaw) ---
@@ -672,7 +684,7 @@ static void task_fusion(void*) {
         s.pos_E = s.pos_N = s.pos_U = 0;
     }
     else if (mode == MODE_AHRS) {
-        ahrs_update(&ahrs, virt_g[0], m.gy2, m.gz2, m.ax2, m.ay2, m.az2, m.mx2, m.my2, m.mz2, m.dt);
+        ahrs_update(&ahrs, fused_g[0], fused_g[1], fused_g[2], fused_a[0], fused_a[1], fused_a[2], fused_m[0], fused_m[1], fused_m[2], m.dt);
         ahrs_get_rpy_deg(&ahrs, DECLINATION_DEG, &s.roll_deg, &s.pitch_deg, &s.yaw_deg);
     }
     else { // MODE_EKF

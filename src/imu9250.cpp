@@ -172,10 +172,6 @@ static void initAK8963()
     // [bit4:5]=01 (16-bit), [bit0:3]=0110 (cont.2) => 0x16
     i2cWriteByte(AK8963_ADDR, AK8963_CNTL1, 0x16);
     delay(10);
-    Serial.print("AK8963 ASA adj = ");
-    Serial.print(magAdjX, 4); Serial.print(", ");
-    Serial.print(magAdjY, 4); Serial.print(", ");
-    Serial.println(magAdjZ, 4);
 }
 
 // -------------------- read accel + gyro --------------------
@@ -473,7 +469,6 @@ void imu9250_calibrate_gyro(int samples)
     }
 
     if (good < 50) {
-        Serial.println("Gyro calib failed: too few valid samples (sensor moved?)");
         return;
     }
 
@@ -481,13 +476,6 @@ void imu9250_calibrate_gyro(int samples)
     gyroBiasY = (float)(gy_sum / good);
     gyroBiasZ = (float)(gz_sum / good);
 
-    Serial.println("Gyro bias calibrated!");
-    Serial.print("gyroBias [rad/s] = ");
-    Serial.print(gyroBiasX, 6); Serial.print(", ");
-    Serial.print(gyroBiasY, 6); Serial.print(", ");
-    Serial.println(gyroBiasZ, 6);
-    Serial.print("samples used = ");
-    Serial.println(good);
 }
 
 void imu9250_calibrate_gyro_accel(int samples)
@@ -533,7 +521,6 @@ void imu9250_calibrate_gyro_accel(int samples)
     }
 
     if (good < 10){
-        Serial.println("Calib failed: too few valid samples");
         return;
     }
 
@@ -564,17 +551,6 @@ void imu9250_calibrate_gyro_accel(int samples)
     accelBiasY = ay_mean - g0 * uy;
     accelBiasZ = az_mean - g0 * uz;
 
-
-    Serial.println("IMU9250 calib done.");
-    Serial.print("accelBias [m/s^2] = ");
-    Serial.print(accelBiasX); Serial.print(", ");
-    Serial.print(accelBiasY); Serial.print(", ");
-    Serial.println(accelBiasZ);
-
-    Serial.print("gyroBias [rad/s] = ");
-    Serial.print(gyroBiasX); Serial.print(", ");
-    Serial.print(gyroBiasY); Serial.print(", ");
-    Serial.println(gyroBiasZ);
 }
 
 void imu9250_collect_mag_minmax(int samples,
@@ -610,10 +586,6 @@ void imu9250_collect_mag_minmax(int samples,
 
         got++;
 
-        if ((got % 100) == 0) {
-            Serial.print("mag calib collected = ");
-            Serial.println(got);
-        }
         // debug
         //Serial.print("mag sample "); Serial.print(got);
         //Serial.print(" | mx="); Serial.print(d.mx);
@@ -659,17 +631,6 @@ void imu9250_compute_mag_calib(float mx_min, float mx_max,
     magScaleX = (mx_range < 1e-3f) ? 1.0f : (avg / mx_range);
     magScaleY = (my_range < 1e-3f) ? 1.0f : (avg / my_range);
     magScaleZ = (mz_range < 1e-3f) ? 1.0f : (avg / mz_range);
-
-    Serial.println("Mag calib:");
-    Serial.print("offset = ");
-    Serial.print(magOffsetX); Serial.print(", ");
-    Serial.print(magOffsetY); Serial.print(", ");
-    Serial.println(magOffsetZ);
-
-    Serial.print("scale  = ");
-    Serial.print(magScaleX); Serial.print(", ");
-    Serial.print(magScaleY); Serial.print(", ");
-    Serial.println(magScaleZ);
 }
 
 void imu9250_set_calibration(
