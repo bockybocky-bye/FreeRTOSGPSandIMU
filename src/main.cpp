@@ -69,6 +69,8 @@ typedef struct {
   // timing
   float dt;          // dt ของ loop นี้ (สำหรับ EKF/AHRS ถ้าจะใช้)
   int32_t skew_us;   // t(หลังอ่าน 9250) - t(หลังอ่าน 6050) หรือจะให้เป็น 6050-9250 ก็ได้
+  int32_t kvh_age_us;          // now - kvh_frame_time (us)
+  uint16_t kvh_backlog_frames; // backlog (frames) before drain
 } imu_msg_t;
 
 typedef struct {
@@ -135,6 +137,8 @@ typedef struct {
   // Bit 3-5: Gyro  (X,Y,Z)
   // Bit 6:   Mag
   uint8_t source_flags;
+  int32_t kvh_age_us;
+  uint16_t kvh_backlog_frames;
 } state_msg_t;
 
 // ===================== GLOBALS =====================
@@ -190,125 +194,134 @@ static void task_imu(void*) {
   Imu9250Data imu0;
   Imu6050Data imu1;
 
-  // ตัวแปรสำหรับ KVH
-  KVH1775Data kvh_raw;      // รับค่าดิบ
-  KVH1775Data kvh_clean;    // ค่าที่กรองแล้ว พร้อมส่ง
-  bool kvh_has_new = false; // flag บอกว่ารอบนี้มีของใหม่ไหม
+  // KVH
+  KVH1775Data kvh_raw;
+  KVH1775Data kvh_last_good;
+  bool kvh_has_new = false;
 
-  // สร้าง Buffer เก็บประวัติ
-  kvh_history_t hist = {0};
+  // ---- KVH frame config ----
+  const int FRAME_BYTES = 38;                // ต้องตรงกับ driver
+  const int KEEP_FRAMES = 2;                 // เก็บท้ายไว้กี่เฟรม
+  const int BACKLOG_LIMIT_FRAMES = 8;        // เกินนี้ flush แรงๆ
+  const int KEEP_BYTES = KEEP_FRAMES * FRAME_BYTES;
 
-  // --- ตั้งค่า Limit การกรอง ---
-  // ถ้าค่า Accel เกิน 15G หรือ Gyro เกิน 2000deg/s ให้ถือว่าเป็น Error/Spike
-  const float SPIKE_LIMIT_G = 15.0f; 
+  // time budget ต่อรอบ (สำคัญมาก ลดหน่วง)
+  // 100Hz => 10ms/รอบ, ให้ KVH ใช้ไม่เกิน ~1.5ms
+  const uint64_t KVH_BUDGET_US = 1500;
+
+  // sanity limits
+  const float SPIKE_LIMIT_G   = 15.0f;
   const float SPIKE_LIMIT_RAD = 35.0f;
 
   uint32_t seq = 0;
   uint64_t prev_us = (uint64_t)esp_timer_get_time();
 
+  // เก็บ “เฟรมล่าสุดตลอดกาล” เพื่อคำนวณ age ได้แม้รอบนี้ไม่มีเฟรมใหม่
+  static uint64_t kvh_last_frame_us = 0;
+
   TickType_t lastWake = xTaskGetTickCount();
   const TickType_t period = pdMS_TO_TICKS(1000 / IMU_HZ);
 
+  static uint32_t t_report = 0;
+  static uint32_t max_loop_us = 0;
+
   for (;;) {
     const uint64_t t_start_us = (uint64_t)esp_timer_get_time();
-    kvh_has_new = false;  
-    // จุดเริ่ม “ชุดเดียวกัน”
-    
+    kvh_has_new = false;
 
-    // อ่าน 9250 ก่อน (มี mag)
+    // ----- IMU0 -----
     imu9250_read(imu0);
     uint64_t t_after_9250 = (uint64_t)esp_timer_get_time();
 
-    // อ่าน 6050 ต่อทันที
+    // ----- IMU1 -----
     bool ok1 = imu6050_read(imu1);
     uint64_t t_after_6050 = (uint64_t)esp_timer_get_time();
-    
-    // จำกัดจำนวนเฟรมต่อ 1 loop เพื่อไม่ให้ dt ลากยาว
-    int frames = 0;
-    const int MAX_FRAMES_PER_LOOP = 2;   // ปรับ 1..3 ได้ตามจริง
 
-    uint64_t t_after_kvh = t_after_6050; // default ถ้าไม่มี KVH
-    // อ่าน KVH1775 (พร้อมระบบกรอง Spike)
-    while (Serial2.available()>= 38 && frames < MAX_FRAMES_PER_LOOP) {
-        if (kvh1775_read(kvh_raw)) {
-            
-            // --- ขั้นตอนที่ 1: แปลงหน่วย Accel เป็น g เพื่อเช็ค Limit ---
-            float acc_g_x = kvh_raw.ax / 9.80665f;
-            float acc_g_y = kvh_raw.ay / 9.80665f;
-            float acc_g_z = kvh_raw.az / 9.80665f;
+    // ----- KVH timing/metrics -----
+    uint64_t t_after_kvh = t_after_6050;
+    uint64_t kvh_frame_us = 0;
 
-            // --- ขั้นตอนที่ 2: Sanity Check (ถีบค่าเว่อร์ทิ้ง) ---
-            if (fabs(acc_g_x) > SPIKE_LIMIT_G || 
-                fabs(acc_g_y) > SPIKE_LIMIT_G || 
-                fabs(acc_g_z) > SPIKE_LIMIT_G) {
-                continue; 
-            }
-            if (fabs(kvh_raw.gx) > SPIKE_LIMIT_RAD ||
-                fabs(kvh_raw.gy) > SPIKE_LIMIT_RAD ||
-                fabs(kvh_raw.gz) > SPIKE_LIMIT_RAD) {
-                continue;
-            }
+    // backlog (ของจริงเป็น bytes) + frames เป็น estimate
+    int backlog_bytes0 = Serial2.available();
+    uint16_t backlog_frames = (backlog_bytes0 > 0) ? (uint16_t)(backlog_bytes0 / FRAME_BYTES) : 0;
 
-            // --- ขั้นตอนที่ 3: บันทึกลง Buffer ---
-            hist.idx = (hist.idx + 1) % 3; // วน loop 0 -> 1 -> 2 -> 0
-
-            hist.ax_buf[hist.idx] = acc_g_x; // เก็บค่า g
-            hist.ay_buf[hist.idx] = acc_g_y;
-            hist.az_buf[hist.idx] = acc_g_z;
-
-            hist.gx_buf[hist.idx] = kvh_raw.gx;
-            hist.gy_buf[hist.idx] = kvh_raw.gy;
-            hist.gz_buf[hist.idx] = kvh_raw.gz;
-
-            hist.mx_buf[hist.idx] = kvh_raw.mx;
-            hist.my_buf[hist.idx] = kvh_raw.my;
-            hist.mz_buf[hist.idx] = kvh_raw.mz;
-
-            // --- ขั้นตอนที่ 4: คำนวณ Median (ค่ากลาง) ---
-            // Accel (หน่วย g)
-            kvh_clean.ax = get_median(hist.ax_buf[0], hist.ax_buf[1], hist.ax_buf[2]);
-            kvh_clean.ay = get_median(hist.ay_buf[0], hist.ay_buf[1], hist.ay_buf[2]);
-            kvh_clean.az = get_median(hist.az_buf[0], hist.az_buf[1], hist.az_buf[2]);
-
-            // Gyro
-            kvh_clean.gx = get_median(hist.gx_buf[0], hist.gx_buf[1], hist.gx_buf[2]);
-            kvh_clean.gy = get_median(hist.gy_buf[0], hist.gy_buf[1], hist.gy_buf[2]);
-            kvh_clean.gz = get_median(hist.gz_buf[0], hist.gz_buf[1], hist.gz_buf[2]);
-
-            // Mag
-            kvh_clean.mx = get_median(hist.mx_buf[0], hist.mx_buf[1], hist.mx_buf[2]);
-            kvh_clean.my = get_median(hist.my_buf[0], hist.my_buf[1], hist.my_buf[2]);
-            kvh_clean.mz = get_median(hist.mz_buf[0], hist.mz_buf[1], hist.mz_buf[2]);
-            
-            kvh_clean.temp = kvh_raw.temp; // Temp ไม่ต้องกรองก็ได้
-
-            kvh_has_new = true;
-            frames++;
-        } else {
-            // ไม่ match header -> กินทิ้ง 1 byte เพื่อขยับหน้าต่างหา header
-            Serial2.read();
-        }
-        t_after_kvh = (uint64_t)esp_timer_get_time();
-
+    // 1) ถ้า backlog เยอะมาก: ทิ้งให้เหลือแค่ท้ายๆ (ไม่พยายามทิ้งเป็น 38*n)
+    if (backlog_bytes0 > (BACKLOG_LIMIT_FRAMES * FRAME_BYTES)) {
+      int drop = backlog_bytes0 - KEEP_BYTES;
+      while (drop-- > 0 && Serial2.available() > 0) {
+        Serial2.read();
+      }
     }
 
-    // คำนวณ dt
-    float dt = (t_start_us  - prev_us) * 1e-6f;
+    // 2) Resync แบบจำกัดรอบ: ถ้าเจอ garbage จะไม่ติด loop นาน
+    //    (ถ้าคุณรู้ byte header จริงของ KVH ให้เช็คกับ peek จะเร็วขึ้นอีก)
+    int resync_steps = 0;
+    while (Serial2.available() >= FRAME_BYTES && resync_steps < 64) {
+      if (kvh1775_read(kvh_raw)) {
+        float acc_g_x = kvh_raw.ax / 9.80665f;
+        float acc_g_y = kvh_raw.ay / 9.80665f;
+        float acc_g_z = kvh_raw.az / 9.80665f;
+
+        if (fabs(acc_g_x) > SPIKE_LIMIT_G || fabs(acc_g_y) > SPIKE_LIMIT_G || fabs(acc_g_z) > SPIKE_LIMIT_G ||
+            fabs(kvh_raw.gx) > SPIKE_LIMIT_RAD || fabs(kvh_raw.gy) > SPIKE_LIMIT_RAD || fabs(kvh_raw.gz) > SPIKE_LIMIT_RAD) {
+          // เฟรมนี้ไม่ดี -> ลองอ่านต่อ
+          continue;
+        }
+
+        // เฟรมดี
+        kvh_last_good = kvh_raw;
+        kvh_has_new = true;
+        kvh_frame_us = (uint64_t)esp_timer_get_time();
+        kvh_last_frame_us = kvh_frame_us;
+        t_after_kvh = kvh_frame_us;
+        break;
+      } else {
+        Serial2.read();
+        resync_steps++;
+      }
+    }
+
+    // 3) Latest-only ภายใน budget: ดูดเพิ่มอีกนิดเพื่อให้ได้ “เฟรมใหม่กว่า” ถ้ามี
+    while (Serial2.available() >= FRAME_BYTES &&
+           ((uint64_t)esp_timer_get_time() - t_after_6050) < KVH_BUDGET_US) {
+
+      if (!kvh1775_read(kvh_raw)) {
+        Serial2.read();
+        continue;
+      }
+
+      float acc_g_x = kvh_raw.ax / 9.80665f;
+      float acc_g_y = kvh_raw.ay / 9.80665f;
+      float acc_g_z = kvh_raw.az / 9.80665f;
+
+      if (fabs(acc_g_x) > SPIKE_LIMIT_G || fabs(acc_g_y) > SPIKE_LIMIT_G || fabs(acc_g_z) > SPIKE_LIMIT_G ||
+          fabs(kvh_raw.gx) > SPIKE_LIMIT_RAD || fabs(kvh_raw.gy) > SPIKE_LIMIT_RAD || fabs(kvh_raw.gz) > SPIKE_LIMIT_RAD) {
+        continue;
+      }
+
+      kvh_last_good = kvh_raw;
+      kvh_has_new = true;
+      kvh_frame_us = (uint64_t)esp_timer_get_time();
+      kvh_last_frame_us = kvh_frame_us;
+      t_after_kvh = kvh_frame_us;
+    }
+
+    // ----- dt -----
+    float dt = (t_start_us - prev_us) * 1e-6f;
     prev_us = t_start_us;
-    if (dt <= 0.0f || dt > 0.05f) dt = 1.0f / IMU_HZ;  // 0.05=50ms กันหลุด
-    
+    if (dt <= 0.0f || dt > 0.05f) dt = 1.0f / IMU_HZ;
 
     imu_msg_t m{};
     m.seq  = ++seq;
-    m.t_us = t_start_us ;
+    m.t_us = t_start_us;
     m.dt   = dt;
 
-    // IMU0 = 9250
+    // IMU0
     m.ax0 = imu0.ax; m.ay0 = imu0.ay; m.az0 = imu0.az;
     m.gx0 = imu0.gx; m.gy0 = imu0.gy; m.gz0 = imu0.gz;
     m.mx0 = imu0.mx; m.my0 = imu0.my; m.mz0 = imu0.mz;
 
-    // IMU1 = 6050
+    // IMU1
     m.imu1_ok = ok1 ? 1 : 0;
     if (ok1) {
       m.ax1 = imu1.ax; m.ay1 = imu1.ay; m.az1 = imu1.az;
@@ -318,40 +331,57 @@ static void task_imu(void*) {
       m.gx1 = m.gy1 = m.gz1 = NAN;
     }
 
-    // IMU2 (KVH1775 - ใช้ค่า Clean ที่กรองแล้ว)
+    // IMU2 (KVH)
     m.imu2_ok = kvh_has_new ? 1 : 0;
     if (kvh_has_new) {
-       // ค่าใน kvh_clean.ax ถูกแปลงเป็น g มาแล้วตั้งแต่ตอนกรอง
-       m.ax2 = kvh_clean.ax * 9.80665f; 
-       m.ay2 = kvh_clean.ay * 9.80665f; 
-       m.az2 = kvh_clean.az * 9.80665f; 
-
-       m.gx2 = kvh_clean.gx;
-       m.gy2 = kvh_clean.gy;
-       m.gz2 = kvh_clean.gz;
-
-       m.mx2 = kvh_clean.mx;
-       m.my2 = kvh_clean.my;
-       m.mz2 = kvh_clean.mz;
-       
-       m.temp2 = kvh_clean.temp;
+      m.ax2 = kvh_last_good.ax;  m.ay2 = kvh_last_good.ay;  m.az2 = kvh_last_good.az;
+      m.gx2 = kvh_last_good.gx;  m.gy2 = kvh_last_good.gy;  m.gz2 = kvh_last_good.gz;
+      m.mx2 = kvh_last_good.mx;  m.my2 = kvh_last_good.my;  m.mz2 = kvh_last_good.mz;
+      m.temp2 = kvh_last_good.temp;
     } else {
-       m.ax2 = m.ay2 = m.az2 = NAN;
-       m.gx2 = m.gy2 = m.gz2 = NAN;
-       m.mx2 = m.my2 = m.mz2 = NAN;
+      m.ax2 = m.ay2 = m.az2 = NAN;
+      m.gx2 = m.gy2 = m.gz2 = NAN;
+      m.mx2 = m.my2 = m.mz2 = NAN;
+      m.temp2 = NAN;
     }
 
-    // skew: เวลาห่างระหว่างจบอ่าน 9250 กับจบอ่าน KVH1775 (บอกค่าใช้เวลาที่เพิ่มเข้ามา)
+    // skew: เวลาเพิ่มจากการอ่าน KVH เทียบกับจบอ่าน 9250
     int64_t skew = (int64_t)t_after_kvh - (int64_t)t_after_9250;
     if (skew >  2000000) skew =  2000000;
     if (skew < -2000000) skew = -2000000;
     m.skew_us = (int32_t)skew;
 
+    // metrics
+    m.kvh_backlog_frames = backlog_frames;
+
+    // age: ถ้ามี last frame มาก่อน ให้คำนวณอายุเสมอ (จะเห็นค้างจริงเวลา KVH หาย)
+    if (kvh_last_frame_us > 0) {
+      int64_t age = (int64_t)t_start_us - (int64_t)kvh_last_frame_us;
+      if (age < 0) age = 0;
+      if (age > 2000000) age = 2000000;
+      m.kvh_age_us = (int32_t)age;
+    } else {
+      m.kvh_age_us = -1;
+    }
+
     if (qImu) xQueueOverwrite(qImu, &m);
 
+    // ===== ใส่ตรงนี้ (ก่อน Delay) =====
+    uint32_t loop_us = (uint32_t)(esp_timer_get_time() - t_start_us);
+    if (loop_us > max_loop_us) max_loop_us = loop_us;
+
+    if (millis() - t_report >= 1000) {
+      t_report = millis();
+      ESP_LOGI("imu-timing", "task_imu loop max = %u us", max_loop_us);
+      max_loop_us = 0;
+    }
+    // ===================================
     vTaskDelayUntil(&lastWake, period);
   }
 }
+
+
+
 
 // ===================== TASK: GPS & COMMAND =====================
 static void task_gps(void*) {
@@ -647,6 +677,9 @@ static void task_fusion(void*) {
     state_msg_t s{};
     s.mode = (uint8_t)mode;
 
+    s.kvh_age_us = m.kvh_age_us;
+    s.kvh_backlog_frames = m.kvh_backlog_frames;
+
     // --- Fill Raw Data ---
     // IMU0 = 9250
     s.imu0_ax = m.ax0; s.imu0_ay = m.ay0; s.imu0_az = m.az0;
@@ -816,7 +849,14 @@ static void task_logger(void*) {
 
   for (;;) {
     if (qState && xQueuePeek(qState, &s, 0) == pdTRUE) {
+      
       print_source_status(s.source_flags);
+      static uint32_t t_last_kvh = 0;
+      if (millis() - t_last_kvh >= 1000) {
+        t_last_kvh = millis();
+        ESP_LOGI(TAG_LOG, "KVH | backlog:%u | age:%d us | skew:%d us",
+                s.kvh_backlog_frames, s.kvh_age_us, s.imu_skew_us);
+      }
       if (s.mode == MODE_RAW) {
         // โหมดดู Sensor ดิบ
         ESP_LOGI(TAG_LOG, "RAW | Ax:%.2f Ay:%.2f Az:%.2f | Gx:%.2f Gy:%.2f Gz:%.2f", 
