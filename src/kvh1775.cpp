@@ -42,7 +42,7 @@ static float _leverArm[3] = {0.0f, 0.0f, 0.0f};
 
 // *** [ตัวแปร Mapping ค่าเริ่มต้น] ***
 // Default: 0,1,2 (X,Y,Z) และ +1,+1,+1 (ไม่กลับด้าน)
-static axis_map3_t _axisMap = { 0, 1, 2, +1, +1, +1 }; // <--- ใส่ -1 ตรงแกน Y (ตัวกลาง) 
+static axis_map3_t _axisMap = { 0, 1, 2, +1, +1, +1 }; // 
 
 static KVH1775Data _lastData;
 
@@ -151,8 +151,10 @@ bool kvh1775_read(KVH1775Data &out) {
                 float mx_s = _cacheMagX * 100.0f; // uT
                 float my_s = _cacheMagY * 100.0f;
                 float mz_s = _cacheMagZ * 100.0f;
-
+                
                 // 2. ลบ Bias (Sensor Frame Bias Correction)
+
+
                 gx_s -= _gyroBiasX;
                 gy_s -= _gyroBiasY;
                 gz_s -= _gyroBiasZ;
@@ -182,7 +184,7 @@ bool kvh1775_read(KVH1775Data &out) {
                 // 4. ส่งค่าออก
                 out.gx = gx_s; out.gy = gy_s; out.gz = gz_s;
                 out.ax = ax_s; out.ay = ay_s; out.az = az_s;
-                out.mx = mx_s; out.my = my_s; out.mz = mz_s;
+                out.mx = -mx_s; out.my = my_s; out.mz = mz_s;
                 out.temp = _cacheTemp;
 
 

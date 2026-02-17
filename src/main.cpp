@@ -210,8 +210,10 @@ static void task_imu(void*) {
   const TickType_t period = pdMS_TO_TICKS(1000 / IMU_HZ);
 
   for (;;) {
+    const uint64_t t_start_us = (uint64_t)esp_timer_get_time();
+    kvh_has_new = false;  
     // จุดเริ่ม “ชุดเดียวกัน”
-    uint64_t t0_us = (uint64_t)esp_timer_get_time();
+    
 
     // อ่าน 9250 ก่อน (มี mag)
     imu9250_read(imu0);
@@ -220,9 +222,14 @@ static void task_imu(void*) {
     // อ่าน 6050 ต่อทันที
     bool ok1 = imu6050_read(imu1);
     uint64_t t_after_6050 = (uint64_t)esp_timer_get_time();
+    
+    // จำกัดจำนวนเฟรมต่อ 1 loop เพื่อไม่ให้ dt ลากยาว
+    int frames = 0;
+    const int MAX_FRAMES_PER_LOOP = 2;   // ปรับ 1..3 ได้ตามจริง
 
+    uint64_t t_after_kvh = t_after_6050; // default ถ้าไม่มี KVH
     // อ่าน KVH1775 (พร้อมระบบกรอง Spike)
-    while (Serial2.available()) {
+    while (Serial2.available()>= 38 && frames < MAX_FRAMES_PER_LOOP) {
         if (kvh1775_read(kvh_raw)) {
             
             // --- ขั้นตอนที่ 1: แปลงหน่วย Accel เป็น g เพื่อเช็ค Limit ---
@@ -234,8 +241,12 @@ static void task_imu(void*) {
             if (fabs(acc_g_x) > SPIKE_LIMIT_G || 
                 fabs(acc_g_y) > SPIKE_LIMIT_G || 
                 fabs(acc_g_z) > SPIKE_LIMIT_G) {
-                // เจอ Spike! ข้ามรอบนี้ไปเลย ไม่บันทึก
                 continue; 
+            }
+            if (fabs(kvh_raw.gx) > SPIKE_LIMIT_RAD ||
+                fabs(kvh_raw.gy) > SPIKE_LIMIT_RAD ||
+                fabs(kvh_raw.gz) > SPIKE_LIMIT_RAD) {
+                continue;
             }
 
             // --- ขั้นตอนที่ 3: บันทึกลง Buffer ---
@@ -272,18 +283,24 @@ static void task_imu(void*) {
             kvh_clean.temp = kvh_raw.temp; // Temp ไม่ต้องกรองก็ได้
 
             kvh_has_new = true;
+            frames++;
+        } else {
+            // ไม่ match header -> กินทิ้ง 1 byte เพื่อขยับหน้าต่างหา header
+            Serial2.read();
         }
+        t_after_kvh = (uint64_t)esp_timer_get_time();
+
     }
 
     // คำนวณ dt
-    uint64_t t_now = (uint64_t)esp_timer_get_time();
-    float dt = (t_now - prev_us) * 1e-6f;
-    prev_us = t0_us;
-    if (dt <= 0.0f || dt > 0.1f) dt = 1.0f / IMU_HZ;
+    float dt = (t_start_us  - prev_us) * 1e-6f;
+    prev_us = t_start_us;
+    if (dt <= 0.0f || dt > 0.05f) dt = 1.0f / IMU_HZ;  // 0.05=50ms กันหลุด
+    
 
     imu_msg_t m{};
     m.seq  = ++seq;
-    m.t_us = t0_us;
+    m.t_us = t_start_us ;
     m.dt   = dt;
 
     // IMU0 = 9250
@@ -325,7 +342,7 @@ static void task_imu(void*) {
     }
 
     // skew: เวลาห่างระหว่างจบอ่าน 9250 กับจบอ่าน KVH1775 (บอกค่าใช้เวลาที่เพิ่มเข้ามา)
-    int64_t skew = (int64_t)t_after_6050 - (int64_t)t_after_9250;
+    int64_t skew = (int64_t)t_after_kvh - (int64_t)t_after_9250;
     if (skew >  2000000) skew =  2000000;
     if (skew < -2000000) skew = -2000000;
     m.skew_us = (int32_t)skew;
@@ -716,7 +733,7 @@ static void task_fusion(void*) {
         if (millis() - t_last_correction >= 100) { 
             t_last_correction = millis();
 
-            float mag_yaw = atan2f(m.my2, m.mx2); 
+            float mag_yaw = atan2f(fused_m[1], fused_m[0]); 
             mag_yaw += (DECLINATION_DEG * 0.0174533f);
             
             // *** ปรับ Offset ตรงนี้ตามการติดตั้งจริง ***

@@ -2,6 +2,8 @@
 #include "Quaternion.h"
 #include <math.h>
 
+
+// NED (North-East-Down) ครับ (หรือพูดให้ถูกคือ Body-Frame Heading ที่ 0 องศา = ทิศหน้ารถ/แกน X)
 // ---------- helpers ----------
 static inline void normalize3(float v[3]) {
   float n = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
