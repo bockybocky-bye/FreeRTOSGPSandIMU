@@ -586,21 +586,10 @@ void imu9250_collect_mag_minmax(int samples,
 
         got++;
 
-        // debug
-        //Serial.print("mag sample "); Serial.print(got);
-        //Serial.print(" | mx="); Serial.print(d.mx);
-        //Serial.print(" my="); Serial.print(d.my);
-        //Serial.print(" mz="); Serial.println(d.mz);
+
 
         delay(20);
     }
-
-    Serial.print("mx_min="); Serial.print(mx_min);
-    Serial.print(" mx_max="); Serial.println(mx_max);
-    Serial.print("my_min="); Serial.print(my_min);
-    Serial.print(" my_max="); Serial.println(my_max);
-    Serial.print("mz_min="); Serial.print(mz_min);
-    Serial.print(" mz_max="); Serial.println(mz_max);
 }
 
 
