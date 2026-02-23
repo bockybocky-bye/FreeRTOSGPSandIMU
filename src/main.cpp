@@ -4,7 +4,7 @@
 
 #include "imu6050.h"   
 #include "imu9250.h"
-#include "GPS_ENU.h"
+#include "gps_queue_enu.h" // <---- [NEW] เปลี่ยนไปใช้ GPS ตัวใหม่
 #include "ahrs.h"
 #include "eskf15.h"
 #include "Quaternion.h"
@@ -78,6 +78,7 @@ typedef struct {
   uint8_t fix_valid, origin_set;
   float E_m, N_m, U_m;
   float E_v, N_v, U_v;
+  uint8_t vel_valid; 
 } gps_msg_t;
 
 typedef enum {
@@ -146,8 +147,9 @@ static QueueHandle_t qImu   = nullptr;
 static QueueHandle_t qGps   = nullptr;
 static QueueHandle_t qCmd   = nullptr;
 static QueueHandle_t qState = nullptr;
+static QueueHandle_t qGpsRaw = nullptr; //[New]
 
-static gps_enu_ctx_t gps;
+static gps_feed_enu_t gps;
 static AHRSState ahrs;
 static eskf15_t ekf;
 
@@ -186,8 +188,11 @@ typedef struct {
     uint8_t idx; // ตัวชี้ตำแหน่งปัจจุบัน (0, 1, 2)
 } kvh_history_t;
 
-
-
+bool gps_raw_push(const GPSRawData* in){
+  if (!qGpsRaw || !in) return false;
+  return xQueueSend(qGpsRaw, in, 0) == pdTRUE;
+}
+// GPSRawData raw = ...; gps_raw_push(&raw); 
 
 // ===================== TASK: IMU0 and IMU1 and IMU2=====================
 static void task_imu(void*) {
@@ -365,14 +370,34 @@ static void task_gps(void*) {
   sys_cmd_t cmd;
   uint32_t seq = 0;
   
+  GPSRawData raw_last{};
+  bool have_raw = false;
 
   TickType_t lastWake = xTaskGetTickCount();
-  const TickType_t period = pdMS_TO_TICKS(10); // ~100Hz parse
+  const TickType_t period = pdMS_TO_TICKS(10); // ~100Hz parse หรือใช้ 20 ~20Hz
 
   for (;;) {
+    GPSRawData raw_in{};
+    bool got_new_raw = false;
+
+    //ดึงให้หมด (เอาตัวล่าสุด)
+    while (qGpsRaw && xQueueReceive(qGpsRaw, &raw_in, 0) == pdTRUE){
+      raw_last = raw_in;
+      have_raw = true;
+      got_new_raw = true;
+    }
     while (qCmd && xQueueReceive(qCmd, &cmd, 0) == pdTRUE) {
-      if (cmd == CMD_SET_ORIGIN) gps_enu_set_origin_from_last_fix(&gps);
-      else if (cmd == CMD_CLEAR_ORIGIN) gps_enu_clear_origin(&gps);
+      if (cmd == CMD_SET_ORIGIN){
+        if (have_raw && raw_last.fix_valid){
+          gps_feed_enu_set_origin_from_fix(&gps, &raw_last);
+          ESP_LOGW(TAG_GPS, "ORIGIN set from last raw fix");
+        }
+        else{
+          ESP_LOGW(TAG_GPS,"Cannot set origin: no valid raw fix yet");
+        }
+
+      }
+      else if (cmd == CMD_CLEAR_ORIGIN) gps_feed_enu_clear_origin(&gps);
       else if (cmd == MODE_SET_AHRS) current_mode = MODE_AHRS;
       else if (cmd == MODE_SET_EKF) { current_mode = MODE_EKF; }
       else if (cmd == MODE_SET_RAW) current_mode = MODE_RAW;
@@ -380,20 +405,24 @@ static void task_gps(void*) {
 
       ESP_LOGW(TAG_GPS, "Command processed: %d", (int)cmd);
     }
+    
+    if (got_new_raw){
+      bool updated = gps.fix_valid ? 1 : 0;
+      if (updated){
+        gps_msg_t g{};
+        g.seq = ++seq;
 
-    if (gps_enu_update(&gps)) {
-      gps_msg_t g{};
-      g.seq = ++seq;
-      g.fix_valid  = gps.fix_valid ? 1 : 0;
-      g.origin_set = gps.origin_set ? 1 : 0;
-      g.E_m = gps.E_m; g.N_m = gps.N_m; g.U_m = gps.U_m;
-      
-      // ---- NEW: velocity ----
-      g.E_v = gps.vel_E_mps;
-      g.N_v = gps.vel_N_mps;
-      g.U_v = gps.vel_U_mps;          // ยังไม่มี vU จาก SOG/COG ก็ใส่ 0 ไปก่อน
-
-      if (qGps) xQueueOverwrite(qGps, &g);
+        g.fix_valid = gps.fix_valid ? 1 : 0;
+        if (g.vel_valid){
+          g.E_v = gps.vE_mps;
+          g.N_v = gps.vN_mps;
+          g.U_v = gps.vU_mps;
+        }
+        else{
+          g.E_v = g.N_v = g.U_v = 0.0f;
+        }
+        if (qGps) xQueueOverwrite(qGps, &g);
+      }
     }
 
     vTaskDelayUntil(&lastWake, period);
@@ -922,6 +951,10 @@ static void task_logger(void*) {
   }
 }
 
+static const int MIN_SATS = 6;
+static const float MAX_HDOP = 2.5f;
+static const int AUTO_ORIGIN_GOOD_COUNT = 20; //อัปเดตทุกๆ 100 ms 10Hz ปรับได้
+
 // ===================== SETUP / LOOP =====================
 void setup() {
   Serial.begin(115200);
@@ -948,13 +981,20 @@ void setup() {
   imu6050_set_accel_calibration(ACC1_BX, ACC1_BY, ACC1_BZ, ACC1_SX, ACC1_SY, ACC1_SZ);
   kvh1775_set_bias(GYRO_BX, GYRO_BY, GYRO_BZ, ACC2_BX, ACC2_BY, ACC2_BZ);
 
-  gps_enu_init(&gps);
-  gps_enu_begin(&gps, GPS_UART, GPS_BAUD, GPS_RX, GPS_TX);
+  //gps_enu_init(&gps);
+  //gps_enu_begin(&gps, GPS_UART, GPS_BAUD, GPS_RX, GPS_TX);
+
+  gps_feed_enu_init(&gps);
+  gps_feed_enu_set_quality_gate(&gps, MIN_SATS, MAX_HDOP);
+  gps_feed_enu_set_auto_origin(&gps, true, AUTO_ORIGIN_GOOD_COUNT);
+
+
 
   qImu   = xQueueCreate(1, sizeof(imu_msg_t));
   qGps   = xQueueCreate(1, sizeof(gps_msg_t));
   qCmd   = xQueueCreate(8, sizeof(sys_cmd_t));
   qState = xQueueCreate(1, sizeof(state_msg_t));
+  qGpsRaw = xQueueCreate(8, sizeof(GPSRawData)); // รับจากข้างนอกที่ผ่านส่งมา
 
   xTaskCreatePinnedToCore(task_imu,    "IMU",  6144,  NULL, 6, NULL, 1); // cpre1
   xTaskCreatePinnedToCore(task_fusion, "FUS",  16384, NULL, 4, NULL, 0);
