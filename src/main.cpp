@@ -524,7 +524,7 @@ static void task_fusion(void*) {
 
       // 3. Init EKF & Set Noise
       eskf15_init(&ekf);
-      eskf15_set_process_noise(&ekf, 0.2f, 0.02f, 0.001f, 0.001f);
+      eskf15_set_process_noise(&ekf, 0.05f, 0.001f, 0.0001f, 0.01f); // sigma_acc , sigma_gyro , sigma_bg_rw, sigma_ba_rw 
 
       // 4. Force Quaternion to init_yaw_enu
       float cy = cosf(init_yaw_enu * 0.5f);
@@ -670,7 +670,7 @@ static void task_fusion(void*) {
         ekf.q[3] = sinf(curr_yaw * 0.5f);
 
         // Set Noise (สำคัญมาก! ห้ามลืม)
-        eskf15_set_process_noise(&ekf, 0.2f, 0.02f, 0.001f, 0.001f);
+        eskf15_set_process_noise(&ekf, 0.05f, 0.001f, 0.0001f, 0.01f); // sigma_acc , sigma_gyro , sigma_bg_rw, sigma_ba_rw 
         last_gps_seq_used = 0;
 
         ESP_LOGI(TAG_FUS, "Re-Align ENU Yaw: %.2f", curr_yaw * 57.2957f);
@@ -744,9 +744,19 @@ static void task_fusion(void*) {
         ahrs_get_rpy_deg(&ahrs, DECLINATION_DEG, &s.roll_deg, &s.pitch_deg, &s.yaw_deg);
     }
     else { // MODE_EKF
+        // --- 1. Remap แกนจาก Board เป็น EKF Standard (X-Forward, Y-Right, Z-Up) ---
         // 1. Prediction
-        eskf15_predict(&ekf, fused_g, fused_a, m.dt);
+        float ekf_a[3] = { fused_a[1], -fused_a[0],  fused_a[2] };
+        float ekf_g[3] = { fused_g[1], -fused_g[0],  fused_g[2] };
+        float ekf_m[3] = { fused_m[0], -fused_m[1],  fused_m[2] };
+        eskf15_predict(&ekf, ekf_g, ekf_a, m.dt);
 
+
+        if (!hasGps || !g.fix_valid) {
+          float zero_vel[3] = {0.0f, 0.0f, 0.0f};
+          // ใช้ sigma น้อยๆ (เช่น 0.05) เพื่อล็อคความเร็วให้เป็น 0
+          eskf15_update_gps_vel(&ekf, zero_vel, 0.05f, 0.05f);
+        }   
         // 2. GPS Update
         if (hasGps && g.fix_valid && g.origin_set && (g.seq != last_gps_seq_used)) {
             last_gps_seq_used = g.seq;
@@ -766,6 +776,7 @@ static void task_fusion(void*) {
                 // Note: Position update stopped to prevent drift
             }
         }
+
 
         // 3. Heading & Height Constraint
         static uint32_t t_last_correction = 0;
@@ -790,7 +801,7 @@ static void task_fusion(void*) {
         float r,p,y;
         quat_to_euler(ekf.q, &r, &p, &y);
         s.roll_deg  = r * 57.2957f;
-        s.pitch_deg = -p * 57.2957f;
+        s.pitch_deg = p * 57.2957f;
         s.yaw_deg   = y * 57.2957f;
         if (s.yaw_deg < 0) s.yaw_deg += 360.0f;
 
@@ -967,11 +978,11 @@ void setup() {
   imu6050_init();
   kvh1775_init(&KVH_SERIAL, KVH_RX_PIN, KVH_TX_PIN);
   
-  axis_map3_t map9250 = { 0, 1, 2, +1, +1, +1 };
+  axis_map3_t map9250 = { 0, 1, 2, -1, -1, +1 };
   imu9250_set_axis_map(map9250);
 
   
-  axis_map3_t map6050 = { 0, 1, 2, +1, +1, +1 };
+  axis_map3_t map6050 = { 0, 1, 2, -1, -1, +1 };
   imu6050_set_axis_map(map6050);
 
   axis_map3_t mapKVH = { 0, 1, 2 , -1, -1, +1 };
