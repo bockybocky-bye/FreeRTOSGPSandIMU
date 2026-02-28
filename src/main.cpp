@@ -748,7 +748,6 @@ static void task_fusion(void*) {
         // 1. Prediction
         float ekf_a[3] = { fused_a[1], -fused_a[0],  fused_a[2] };
         float ekf_g[3] = { fused_g[1], -fused_g[0],  fused_g[2] };
-        float ekf_m[3] = { fused_m[0], -fused_m[1],  fused_m[2] };
         eskf15_predict(&ekf, ekf_g, ekf_a, m.dt);
 
 
@@ -760,14 +759,43 @@ static void task_fusion(void*) {
         // 2. GPS Update
         if (hasGps && g.fix_valid && g.origin_set && (g.seq != last_gps_seq_used)) {
             last_gps_seq_used = g.seq;
+
+            
+
+            // 1. ดึงค่า Config ของระยะติดตั้งเสาอากาศ GPS เทียบกับ Center (IMU)
+            const mount_offset_t* off_gps = mount_get_config(MOUNT_GPS_MAIN);
+            float Rnb[3][3];
+            quat_to_R(ekf.q, Rnb); 
+            float l_gps_n[3];
+            lever_arm_rotate_to_nav(Rnb, off_gps, l_gps_n);
+
+            float p_ant_pred[3];
+            p_ant_pred[0] = ekf.p[0] + l_gps_n[0];
+            p_ant_pred[1] = ekf.p[1] + l_gps_n[1];
+            p_ant_pred[2] = ekf.p[2] + l_gps_n[2];
+
+
+            // 4. คำนวณหา Velocity ที่เสาอากาศ (ถ้าต้องการความละเอียดสูง)
+            float v_ant_pred[3];
+            lever_arm_gps_vel_pred(ekf.v, Rnb, ekf_g, off_gps, v_ant_pred);
+
             float v2 = 0.0f;
             if (!isnan(g.E_v) && !isnan(g.N_v)) v2 = g.E_v*g.E_v + g.N_v*g.N_v;
 
             if (v2 > 0.09f) { 
-                float pos[3] = {g.E_m, g.N_m, g.U_m};
-                float vel[3] = {g.E_v, g.N_v, g.U_v};
-                eskf15_update_gps_pos(&ekf, pos, 2.0f, 10.0f);
-                eskf15_update_gps_vel(&ekf, vel, 0.5f, 5.0f);
+                float pos_meas[3] = {g.E_m, g.N_m, g.U_m};
+                float vel_meas[3] = {g.E_v, g.N_v, g.U_v};
+
+                // ส่งตำแหน่ง GPS จริง เทียบกับ ตำแหน่งเสาอากาศที่คาดหวัง
+                // (หมายเหตุ: ขึ้นอยู่กับ Library ESKF ของคุณว่าออกแบบมาให้รับ p_ant_pred หรือจัดการภายใน)
+                // หาก ESKF รับแค่ตำแหน่งดิบ คุณต้องลบ Lever Arm ออกจาก Measurement ก่อนส่งเข้าฟิลเตอร์:
+                float pos_corrected[3] = {
+                pos_meas[0] - l_gps_n[0],
+                pos_meas[1] - l_gps_n[1],
+                pos_meas[2] - l_gps_n[2]
+                };
+                eskf15_update_gps_pos(&ekf, pos_corrected, 2.0f, 10.0f);
+                eskf15_update_gps_vel(&ekf, vel_meas, 0.5f, 5.0f);
             } 
             else { // Zero Velocity Update (ZUPT)
                 ekf.v[0] = 0.0f; ekf.v[1] = 0.0f; ekf.v[2] = 0.0f;
@@ -780,13 +808,13 @@ static void task_fusion(void*) {
 
         // 3. Heading & Height Constraint
         static uint32_t t_last_correction = 0;
-        if (millis() - t_last_correction >= 10) {  // 20 ms 50 Hz
+        if (millis() - t_last_correction >= 10) {  // 20 ms 50 Hz หรือ 10 ms 100 Hz
             t_last_correction = millis();
 
             float mag_yaw = atan2f(fused_m[1], fused_m[0]); 
             mag_yaw += (DECLINATION_DEG * 0.0174533f);
             
-            // *** ปรับ Offset ตรงนี้ตามการติดตั้งจริง ***
+            // *** ปรับ Offset ตรงนี้ตามการติดตั้งจริง *** ให้หัวเรือไปอยู่ที่เเกน y โดยทำการ +90 องศา
             float yaw_offset = M_PI_2; 
             mag_yaw += yaw_offset;
 
