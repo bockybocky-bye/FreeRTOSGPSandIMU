@@ -2,7 +2,7 @@
 #include <Wire.h>
 #include <math.h>
 #include <string.h>
-
+#include "config.h"
 // -------------------- I2C addresses --------------------
 #define MPU9250_ADDR  0x68
 #define AK8963_ADDR   0x0C
@@ -46,9 +46,6 @@ static float accelScaleY = 1.0f;
 static float accelScaleZ = 1.0f;
 
 
-static float gyroBiasX  = -0.065138f;  // [rad/s]
-static float gyroBiasY  = -0.055220f;
-static float gyroBiasZ  =  0.05669f;
 
 
 // ค่าเก็บไว้ล่าสุด (ถ้า mag ยังไม่ ready จะใช้ค่าก่อนหน้า)
@@ -64,19 +61,6 @@ static const float MAG_UT_PER_LSB = 0.15f;  // 16-bit: 0.15 µT/LSB (AK8963)
 static float rpZeroRollDeg  = 0.0f;
 static float rpZeroPitchDeg = 0.0f;
 
-
-// ===================== Magneto 1.2 calibration params =====================
-// ✅ ใส่ค่าจากหน้าจอ Magneto 1.2 ตรง "Combined bias (b)" (3 ค่า)
-static const float MAG_B[3] = {
-  -31.96901f,  40.010620f,  51.380755f
-};
-
-// ✅ ใส่ค่าจากหน้าจอ Magneto 1.2 ตรง "Correction ... (A^-1)" (3x3)
-static const float MAG_AINV[3][3] = {
-  { 1.774751f, -0.034780f, 0.053972f },
-  { -0.034780f,  1.640995f,  0.227938f },
-  {  0.053972f,  0.227938f,  1.733573f }
-};
 
 // เปิด/ปิดการใช้ Magneto calibration ในงานจริง
 static const bool USE_MAGNETO_CAL = true;
@@ -210,9 +194,9 @@ static void readAccelGyro(Imu9250Data &out)
     const float DEG2RAD = PI / 180.0f;
 
     // NEW: ลบ bias
-    out.gx = gx_dps * DEG2RAD - gyroBiasX;
-    out.gy = gy_dps * DEG2RAD - gyroBiasY;
-    out.gz = gz_dps * DEG2RAD - gyroBiasZ;
+    out.gx = gx_dps * DEG2RAD - gyroBiasX_IMU0;
+    out.gy = gy_dps * DEG2RAD - gyroBiasY_IMU0;
+    out.gz = gz_dps * DEG2RAD - gyroBiasZ_IMU0;
 }
 
 bool imu9250_read_accel_g_raw(float *ax_g, float *ay_g, float *az_g)
@@ -472,9 +456,9 @@ void imu9250_calibrate_gyro(int samples)
         return;
     }
 
-    gyroBiasX = (float)(gx_sum / good);
-    gyroBiasY = (float)(gy_sum / good);
-    gyroBiasZ = (float)(gz_sum / good);
+    gyroBiasX_IMU0 = (float)(gx_sum / good);
+    gyroBiasX_IMU0 = (float)(gy_sum / good);
+    gyroBiasZ_IMU0 = (float)(gz_sum / good);
 
 }
 
@@ -534,9 +518,9 @@ void imu9250_calibrate_gyro_accel(int samples)
 
 
     // gyro bias = mean
-    gyroBiasX = (float)gx_mean;
-    gyroBiasY = (float)gy_mean;
-    gyroBiasZ = (float)gz_mean;
+    gyroBiasX_IMU0 = (float)gx_mean;
+    gyroBiasX_IMU0 = (float)gy_mean;
+    gyroBiasZ_IMU0 = (float)gz_mean;
 
     // accel bias: หาแนว gravity จาก mean แล้วเอา "ส่วนที่เกิน g" ออก
     float norm = sqrtf(ax_mean*ax_mean + ay_mean*ay_mean + az_mean*az_mean);
@@ -629,7 +613,7 @@ void imu9250_set_calibration(
   float msx, float msy, float msz)
 {
   accelBiasX = axb; accelBiasY = ayb; accelBiasZ = azb;
-  gyroBiasX  = gxb; gyroBiasY  = gyb; gyroBiasZ  = gzb;
+  gyroBiasX_IMU0  = gxb; gyroBiasX_IMU0  = gyb; gyroBiasZ_IMU0  = gzb;
   magOffsetX = mox; magOffsetY = moy; magOffsetZ = moz;
   magScaleX  = msx; magScaleY  = msy; magScaleZ  = msz;
 }

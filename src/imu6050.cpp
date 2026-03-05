@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include <math.h>
 #include <string.h>
+#include "config.h"
 
 // -------------------- I2C address --------------------
 #define MPU6050_ADDR  0x69
@@ -17,7 +18,7 @@
 static float accelBiasX = 0.0f, accelBiasY = 0.0f, accelBiasZ = 0.0f;
 static float accelScaleX = 1.0f, accelScaleY = 1.0f, accelScaleZ = 1.0f;
 
-static float gyroBiasX  = -0.020918f, gyroBiasY  = 0.011192f, gyroBiasZ  = 0.010069f;
+
 
 // axis map (alignment)
 static axis_map3_t g_map = { 0,1,2, +1,+1,+1 }; // identity
@@ -85,7 +86,7 @@ void imu6050_set_accel_calibration(float axb_mps2, float ayb_mps2, float azb_mps
 
 void imu6050_set_gyro_bias(float gxb_rads, float gyb_rads, float gzb_rads)
 {
-  gyroBiasX = gxb_rads; gyroBiasY = gyb_rads; gyroBiasZ = gzb_rads;
+  gyroBiasX_IMU1 = gxb_rads; gyroBiasY_IMU1 = gyb_rads; gyroBiasZ_IMU1 = gzb_rads;
 }
 
 // -------------------- raw helpers --------------------
@@ -159,9 +160,9 @@ bool imu6050_read(Imu6050Data &out)
     float gy_dps = (float)gy_raw / 65.5f;
     float gz_dps = (float)gz_raw / 65.5f;
 
-    out.gx = gx_dps * DEG2RAD - gyroBiasX;
-    out.gy = gy_dps * DEG2RAD - gyroBiasY;
-    out.gz = gz_dps * DEG2RAD - gyroBiasZ;
+    out.gx = gx_dps * DEG2RAD - gyroBiasX_IMU1;
+    out.gy = gy_dps * DEG2RAD - gyroBiasY_IMU1;
+    out.gz = gz_dps * DEG2RAD - gyroBiasZ_IMU1;
 
   // apply alignment mapping (สำคัญสำหรับเทส multi sensor)
     apply_axis_map3(&g_map, &out.ax, &out.ay, &out.az);
@@ -172,7 +173,7 @@ bool imu6050_read(Imu6050Data &out)
 
 void imu6050_get_gyro_bias(float *bx, float *by, float *bz)
 {
-  if (bx) *bx = gyroBiasX;
-  if (by) *by = gyroBiasY;
-  if (bz) *bz = gyroBiasZ;
+  if (bx) *bx = gyroBiasX_IMU1;
+  if (by) *by = gyroBiasY_IMU1;
+  if (bz) *bz = gyroBiasZ_IMU1;
 }

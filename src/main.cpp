@@ -11,6 +11,7 @@
 #include "mounts.h"
 #include "lever_arm.h"
 #include "kvh1775.h"   // <--- [NEW] เพิ่ม Driver KVH
+#include "config.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -153,21 +154,9 @@ static gps_feed_enu_t gps;
 static AHRSState ahrs;
 static eskf15_t ekf;
 
-static volatile FusionMode current_mode = MODE_AHRS;
+static volatile FusionMode current_mode = MODE_EKF;
 
-static const float DECLINATION_DEG = -0.6509f;
 
-// ACC calib (IMU0)
-static const float ACC0_BX = 0.746057, ACC0_BY = 0.155018f, ACC0_BZ = -2.317970f;
-static const float ACC0_SX = 1.003011f, ACC0_SY = 1.002525f, ACC0_SZ = 0.984282f;
-
-// ACC calib (IMU1)
-static const float ACC1_BX = 0.369749f, ACC1_BY = 0.073370f, ACC1_BZ = 0.421640f;
-static const float ACC1_SX = 1.000061f, ACC1_SY = 0.999472f, ACC1_SZ = 0.976314f;
-
-// ACC calib (IMU2)
-static const float ACC2_BX = -0.00031f, ACC2_BY = 0.02242f, ACC2_BZ = -0.00809f;
-static const float GYRO_BX = -0.3728f, GYRO_BY = -0.0004f, GYRO_BZ = -0.0004f;
 
 // ฟังก์ชันหาค่ากลาง (Median) จาก 3 ค่า
 // ช่วยตัด Noise แบบ Spike ได้ดีมาก โดยไม่ทำให้ข้อมูลช้าจนเกินไป
@@ -660,8 +649,8 @@ static void task_fusion(void*) {
         eskf15_init(&ekf);
 
         // คำนวณทิศปัจจุบัน (เหมือนตอน Start)
-        float curr_yaw = atan2f(fused_m[1], fused_m[0]);
-        curr_yaw += (DECLINATION_DEG * 0.0174533f) + M_PI_2;
+        float curr_yaw = atan2f(fused_m[0], fused_m[1]);
+        curr_yaw += (DECLINATION_DEG * 0.0174533f) ;
 
         // Force Set Quaternion
         ekf.q[0] = cosf(curr_yaw * 0.5f);
@@ -746,8 +735,8 @@ static void task_fusion(void*) {
     else { // MODE_EKF
         // --- 1. Remap แกนจาก Board เป็น EKF Standard (X-Forward, Y-Right, Z-Up) ---
         // 1. Prediction
-        float ekf_a[3] = { fused_a[1], -fused_a[0],  fused_a[2] };
-        float ekf_g[3] = { fused_g[1], -fused_g[0],  fused_g[2] };
+        float ekf_a[3] = { fused_a[0], fused_a[1],  fused_a[2] };
+        float ekf_g[3] = { fused_g[0], fused_g[1],  fused_g[2] };
         eskf15_predict(&ekf, ekf_g, ekf_a, m.dt);
 
 
@@ -811,25 +800,29 @@ static void task_fusion(void*) {
         if (millis() - t_last_correction >= 10) {  // 20 ms 50 Hz หรือ 10 ms 100 Hz
             t_last_correction = millis();
 
-            float mag_yaw = atan2f(fused_m[1], fused_m[0]); 
+            float mag_yaw = atan2f(fused_m[0], fused_m[1]); 
             mag_yaw += (DECLINATION_DEG * 0.0174533f);
             
             // *** ปรับ Offset ตรงนี้ตามการติดตั้งจริง *** ให้หัวเรือไปอยู่ที่เเกน y โดยทำการ +90 องศา
-            float yaw_offset = M_PI_2; 
-            mag_yaw += yaw_offset;
-
+            // *** ปรับ Offset ตรงนี้ตามการติดตั้งจริง *** ให้หัวเรือไปอยู่ที่เเกน y โดยทำการ +90 องศา
+            /*
+            if(m.imu2_ok){
+              float yaw_offset = M_PI; 
+              mag_yaw += yaw_offset;
+            }
+            */
             if (mag_yaw > M_PI)  mag_yaw -= 2*M_PI;
             if (mag_yaw < -M_PI) mag_yaw += 2*M_PI;
 
-            eskf15_update_heading(&ekf, mag_yaw, 0.25f); 
+            eskf15_update_heading(&ekf, mag_yaw, 0.05f);  // ปรับตรงนี้ถ้าช้า 
             eskf15_update_height_constraint(&ekf, 0.0f, 0.2f);
         }
 
         // 4. Output State
         float r,p,y;
         quat_to_euler(ekf.q, &r, &p, &y);
-        s.roll_deg  = r * 57.2957f;
-        s.pitch_deg = p * 57.2957f;
+        s.roll_deg  = r * 57.2957f ;
+        s.pitch_deg = p * 57.2957f ;
         s.yaw_deg   = y * 57.2957f;
         if (s.yaw_deg < 0) s.yaw_deg += 360.0f;
 
@@ -914,6 +907,7 @@ static void task_logger(void*) {
       }
       else if (s.mode == MODE_IMU){
         // --- IMU Compare Mode (3 Sensors) ---
+        delay(200);
         ESP_LOGI(TAG_IMU, "=== IMU COMPARISON (Raw & Corrected) ===");
         
         // 1. MPU-9250
@@ -1013,7 +1007,7 @@ void setup() {
   axis_map3_t map6050 = { 0, 1, 2, -1, -1, +1 };
   imu6050_set_axis_map(map6050);
 
-  axis_map3_t mapKVH = { 0, 1, 2 , -1, -1, +1 };
+  axis_map3_t mapKVH = { 0, 1, 2 , 1, 1, +1 };
   kvh1775_set_axis_map(mapKVH);
 
   imu9250_set_accel_calibration(ACC0_BX, ACC0_BY, ACC0_BZ, ACC0_SX, ACC0_SY, ACC0_SZ);
@@ -1036,9 +1030,9 @@ void setup() {
   qGpsRaw = xQueueCreate(8, sizeof(GPSRawData)); // รับจากข้างนอกที่ผ่านส่งมา
 
   xTaskCreatePinnedToCore(task_imu,    "IMU",  6144,  NULL, 6, NULL, 1); // cpre1
-  xTaskCreatePinnedToCore(task_fusion, "FUS",  16384, NULL, 4, NULL, 0);
-  xTaskCreatePinnedToCore(task_gps,    "GPS",  4096,  NULL, 3, NULL, 0);
-  xTaskCreatePinnedToCore(task_logger, "LOG",  8192,  NULL, 2, NULL, 0);
+  xTaskCreatePinnedToCore(task_fusion, "FUS",  16384, NULL, 4, NULL, 1);
+  xTaskCreatePinnedToCore(task_gps,    "GPS",  4096,  NULL, 3, NULL, 1);
+  xTaskCreatePinnedToCore(task_logger, "LOG",  8192,  NULL, 2, NULL, 1);
 
   Serial.println("SYSTEM READY: a=AHRS, k=EKF, r=RAW, i=IMU_TEST,o=Origin, c=ClearOrigin");
 }

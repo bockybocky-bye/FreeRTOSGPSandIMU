@@ -1,4 +1,5 @@
 #include "kvh1775.h"
+#include "config.h"
 
 // -------------------- Config & Constants --------------------
 #define KVH_BAUDRATE 115200
@@ -21,9 +22,7 @@ static float _gyroBiasX = 0.0f, _gyroBiasY = 0.0f, _gyroBiasZ = 0.0f;
 static float _accelBiasX = 0.0f, _accelBiasY = 0.0f, _accelBiasZ = 0.0f;
 
 // --- Mag Calibration ---
-static bool  _useMagCalib = false; // เริ่มต้นปิดไว้
-static float _magBias[3] = {0,0,0};
-static float _magMatrix[3][3] = {{1,0,0},{0,1,0},{0,0,1}};
+static bool  _useMagCalib = true; // เริ่มต้นปิดไว้
 
 // --- [NEW] Body Frame & Lever Arm Variables ---
 
