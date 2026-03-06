@@ -63,7 +63,8 @@ void gps_feed_enu_clear_origin(gps_feed_enu_t* ctx);
 
 //Feed ONE raw sample ->update ctx -> compute ENU.
 //Retirn true when accepted update (fix_valid true). ENU is computed only if origin_set true.
-bool gps_feed_enu_update(gps_feed_enu_t* ctx, const GPSRawData* raw);
+bool gps_feed_enu_update_from_raw(gps_feed_enu_t* ctx, const GPSRawData* raw);
+
 
 bool gps_feed_enu_has_fix(const gps_feed_enu_t* ctx);
 bool gps_feed_enu_has_origin(const gps_feed_enu_t* ctx);

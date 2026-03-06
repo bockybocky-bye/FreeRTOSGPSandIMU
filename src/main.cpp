@@ -300,6 +300,7 @@ static void task_imu(void*) {
     m.mx0 = imu0.mx; m.my0 = imu0.my; m.mz0 = imu0.mz;
 
     // IMU1
+    
     m.imu1_ok = ok1 ? 1 : 0;
     if (ok1) {
       m.ax1 = imu1.ax; m.ay1 = imu1.ay; m.az1 = imu1.az;
@@ -363,7 +364,8 @@ static void task_gps(void*) {
   bool have_raw = false;
 
   TickType_t lastWake = xTaskGetTickCount();
-  const TickType_t period = pdMS_TO_TICKS(10); // ~100Hz parse หรือใช้ 20 ~20Hz
+  const TickType_t period = pdMS_TO_TICKS(10); // ~100Hz 
+
 
   for (;;) {
     GPSRawData raw_in{};
@@ -395,23 +397,41 @@ static void task_gps(void*) {
       ESP_LOGW(TAG_GPS, "Command processed: %d", (int)cmd);
     }
     
+// --- 3. แปรรูปและส่งต่อข้อมูล (เมื่อมีข้อมูลดิบใหม่เข้ามา) ---
     if (got_new_raw){
-      bool updated = gps.fix_valid ? 1 : 0;
-      if (updated){
-        gps_msg_t g{};
-        g.seq = ++seq;
+      
+      // อัปเดตข้อมูลเข้าไลบรารี โดยเก็บค่า return มาเป็นสถานะ Fix
+      bool has_fix = gps_feed_enu_update_from_raw(&gps, &raw_last); 
 
-        g.fix_valid = gps.fix_valid ? 1 : 0;
-        if (g.vel_valid){
-          g.E_v = gps.vE_mps;
-          g.N_v = gps.vN_mps;
-          g.U_v = gps.vU_mps;
-        }
-        else{
-          g.E_v = g.N_v = g.U_v = 0.0f;
-        }
-        if (qGps) xQueueOverwrite(qGps, &g);
+      // -------------------------------------------------------------
+      // สำคัญ: ต้องสร้าง Message ส่งให้ EKF "เสมอ" ไม่ว่าจะมี Fix หรือไม่
+      // เพื่อให้ EKF รู้ว่าตอนนี้สถานะ GPS เป็นยังไง (ถ้าหลุด EKF จะได้ตัด GPS ออก)
+      // -------------------------------------------------------------
+      gps_msg_t g{}; 
+      g.seq = ++seq;
+      g.fix_valid = has_fix ? 1 : 0; 
+      g.origin_set = gps_feed_enu_has_origin(&gps) ? 1 : 0;
+
+      // ดึงค่าตำแหน่ง ENU (เมตร)
+      // (ถ้าไม่มี Fix ฟังก์ชันในไลบรารีคุณจะจ่ายค่า 0.0f ออกมาให้อยู่แล้ว ปลอดภัยครับ)
+      gps_feed_enu_get_enu(&gps, &g.E_m, &g.N_m, &g.U_m);
+
+      // ดึงค่าความเร็ว
+      float vE, vN;
+      if (gps_feed_enu_get_vel_en(&gps, &vE, &vN)){
+        g.vel_valid = 1;
+        g.E_v = vE;
+        g.N_v = vN;
+        g.U_v = 0.0f; // ในไลบรารีเรือ = 0 อยู่แล้ว
+      } else {
+        g.vel_valid = 0;
+        g.E_v = 0.0f;
+        g.N_v = 0.0f;
+        g.U_v = 0.0f;
       }
+
+      // ส่งเข้าคิวให้ task_fusion เอาไปใช้งานต่อ อัปเดตทุกรอบที่มีข้อมูลดิบใหม่
+      if (qGps) xQueueOverwrite(qGps, &g);
     }
 
     vTaskDelayUntil(&lastWake, period);
@@ -503,9 +523,15 @@ static void task_fusion(void*) {
       ESP_LOGI(TAG_FUS, "Waiting for IMU to align Yaw with ENU...");
   
       if (xQueueReceive(qImu, &m, portMAX_DELAY) == pdTRUE) {
-      
+      float mag_yaw;
       // 1. Calc Raw Magnetic Yaw
-      float mag_yaw = atan2f(m.my0, m.mx0);
+      if (m.imu2_ok) {
+          mag_yaw = atan2f(m.my2, m.mx2); // ✅ ใช้ KVH เป็นพระเอก
+          ESP_LOGI(TAG_FUS, "Init Yaw using KVH Mag");
+      } else {
+          mag_yaw = atan2f(m.my0, m.mx0); // 🔄 ตัวสำรอง 9250
+          ESP_LOGI(TAG_FUS, "Init Yaw using 9250 Mag");
+      }
 
       // 2. Convert to ENU (East=0, North=90)
       //    Logic: Raw Mag + Declination + 90_deg_offset
@@ -649,8 +675,8 @@ static void task_fusion(void*) {
         eskf15_init(&ekf);
 
         // คำนวณทิศปัจจุบัน (เหมือนตอน Start)
-        float curr_yaw = atan2f(fused_m[0], fused_m[1]);
-        curr_yaw += (DECLINATION_DEG * 0.0174533f) ;
+        float curr_yaw = atan2f(fused_m[1], fused_m[0]);
+        curr_yaw += (DECLINATION_DEG * 0.0174533f) + M_PI_2;
 
         // Force Set Quaternion
         ekf.q[0] = cosf(curr_yaw * 0.5f);
@@ -739,8 +765,14 @@ static void task_fusion(void*) {
         float ekf_g[3] = { fused_g[0], fused_g[1],  fused_g[2] };
         eskf15_predict(&ekf, ekf_g, ekf_a, m.dt);
 
+        // ประเมินว่าเรือ "จอดสนิท" หรือไม่ จากค่าการหมุน (Gyro) 
+        float gyro_norm = sqrtf(ekf_g[0]*ekf_g[0] + ekf_g[1]*ekf_g[1] + ekf_g[2]*ekf_g[2]);
+        
+        // กำหนด Threshold: ถ้าหมุนน้อยกว่า ~1.1 องศา/วินาที ถือว่านิ่ง (0.02 rad/s)
+        bool imu_is_still = (gyro_norm < 0.02f);
 
-        if (!hasGps || !g.fix_valid) {
+
+        if ( (!hasGps || !g.fix_valid) && imu_is_still) {
           float zero_vel[3] = {0.0f, 0.0f, 0.0f};
           // ใช้ sigma น้อยๆ (เช่น 0.05) เพื่อล็อคความเร็วให้เป็น 0
           eskf15_update_gps_vel(&ekf, zero_vel, 0.05f, 0.05f);
@@ -787,9 +819,8 @@ static void task_fusion(void*) {
                 eskf15_update_gps_vel(&ekf, vel_meas, 0.5f, 5.0f);
             } 
             else { // Zero Velocity Update (ZUPT)
-                ekf.v[0] = 0.0f; ekf.v[1] = 0.0f; ekf.v[2] = 0.0f;
                 float zero_vel[3] = {0.0f, 0.0f, 0.0f};
-                eskf15_update_gps_vel(&ekf, zero_vel, 0.05f, 5.0f);
+                eskf15_update_gps_vel(&ekf, zero_vel, 0.01f, 5.0f);
                 // Note: Position update stopped to prevent drift
             }
         }
@@ -800,8 +831,8 @@ static void task_fusion(void*) {
         if (millis() - t_last_correction >= 10) {  // 20 ms 50 Hz หรือ 10 ms 100 Hz
             t_last_correction = millis();
 
-            float mag_yaw = atan2f(fused_m[0], fused_m[1]); 
-            mag_yaw += (DECLINATION_DEG * 0.0174533f);
+            float mag_yaw = atan2f(fused_m[1], fused_m[0]); 
+            mag_yaw += (DECLINATION_DEG * 0.0174533f) + M_PI_2;
             
             // *** ปรับ Offset ตรงนี้ตามการติดตั้งจริง *** ให้หัวเรือไปอยู่ที่เเกน y โดยทำการ +90 องศา
             // *** ปรับ Offset ตรงนี้ตามการติดตั้งจริง *** ให้หัวเรือไปอยู่ที่เเกน y โดยทำการ +90 องศา
@@ -811,10 +842,10 @@ static void task_fusion(void*) {
               mag_yaw += yaw_offset;
             }
             */
-            if (mag_yaw > M_PI)  mag_yaw -= 2*M_PI;
-            if (mag_yaw < -M_PI) mag_yaw += 2*M_PI;
+            if (mag_yaw > M_PI)  mag_yaw -= 2.0f*M_PI;
+            if (mag_yaw < -M_PI) mag_yaw += 2.0f*M_PI;
 
-            eskf15_update_heading(&ekf, mag_yaw, 0.05f);  // ปรับตรงนี้ถ้าช้า 
+            eskf15_update_heading(&ekf, mag_yaw, 0.25f);  // ปรับตรงนี้ถ้าช้า 
             eskf15_update_height_constraint(&ekf, 0.0f, 0.2f);
         }
 
@@ -907,7 +938,7 @@ static void task_logger(void*) {
       }
       else if (s.mode == MODE_IMU){
         // --- IMU Compare Mode (3 Sensors) ---
-        delay(200);
+        vTaskDelay(pdMS_TO_TICKS(200));  // ✅ yield ให้ task อื่น
         ESP_LOGI(TAG_IMU, "=== IMU COMPARISON (Raw & Corrected) ===");
         
         // 1. MPU-9250
