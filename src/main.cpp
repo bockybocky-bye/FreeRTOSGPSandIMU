@@ -514,98 +514,63 @@ static void task_fusion(void*) {
   static FusionMode prev_mode = MODE_AHRS;
   const mount_offset_t* off_9250 = mount_get_config(MOUNT_IMU_9250);
   const mount_offset_t* off_6050 = mount_get_config(MOUNT_IMU_6050);
-  const mount_offset_t* off_kvh = mount_get_config(MOUNT_IMU_1775);
+  const mount_offset_t* off_kvh  = mount_get_config(MOUNT_IMU_1775);
 
-  FusionMode mode = current_mode;
-  if (mode != prev_mode) {
-    if (mode == MODE_EKF) {
-
-      ESP_LOGI(TAG_FUS, "Waiting for IMU to align Yaw with ENU...");
-  
-      if (xQueueReceive(qImu, &m, portMAX_DELAY) == pdTRUE) {
-      float mag_yaw;
-      // 1. Calc Raw Magnetic Yaw
-      if (m.imu2_ok) {
-          mag_yaw = atan2f(m.my2, m.mx2); // ✅ ใช้ KVH เป็นพระเอก
-          ESP_LOGI(TAG_FUS, "Init Yaw using KVH Mag");
-      } else {
-          mag_yaw = atan2f(m.my0, m.mx0); // 🔄 ตัวสำรอง 9250
-          ESP_LOGI(TAG_FUS, "Init Yaw using 9250 Mag");
-      }
-
-      // 2. Convert to ENU (East=0, North=90)
-      //    Logic: Raw Mag + Declination + 90_deg_offset
-      float init_yaw_enu = mag_yaw + (DECLINATION_DEG * 0.0174533f) + M_PI_2;
-
-      // 3. Init EKF & Set Noise
-      eskf15_init(&ekf);
-      eskf15_set_process_noise(&ekf, 0.05f, 0.001f, 0.0001f, 0.01f); // sigma_acc , sigma_gyro , sigma_bg_rw, sigma_ba_rw 
-
-      // 4. Force Quaternion to init_yaw_enu
-      float cy = cosf(init_yaw_enu * 0.5f);
-      float sy = sinf(init_yaw_enu * 0.5f);
-      ekf.q[0] = cy;   
-      ekf.q[1] = 0.0f; 
-      ekf.q[2] = 0.0f; 
-      ekf.q[3] = sy;   
-
-      ESP_LOGW(TAG_FUS, ">>> ENU STARTED! Yaw: %.2f deg (East=0, North=90)", init_yaw_enu * 57.2957f);
-    }
-  }
-    prev_mode = mode;
-  }
+  // [BUG-01 FIX] ลบ block mode-change นอก loop ออกทั้งหมด
+  // เดิม: มี xQueueReceive + eskf15_init อยู่ตรงนี้ ทำให้ init ใช้ raw mag
+  //       และ FusionMode mode ถูกประกาศซ้ำ (variable shadowing)
+  // แก้:  ทุกอย่างย้ายเข้าไปอยู่ใน loop ทำงานชั้นเดียว ใช้ fused_m เหมือนกันทุกครั้ง
 
   for (;;) {
     if (!qImu || xQueueReceive(qImu, &m, portMAX_DELAY) != pdTRUE) continue;
-    
+
     bool hasGps = false;
     if (qGps && xQueuePeek(qGps, &g, 0) == pdTRUE) hasGps = true;
+
     // =================================================================
     //  STEP 1: เตรียมข้อมูลดิบ
     // =================================================================
-    float a0_center[3]; // ค่า 9250 ที่ย้ายมา Center แล้ว
-    float a1_center[3]; // ค่า 6050 ที่ย้ายมา Center เเล้ว
     float a0[3] = {m.ax0, m.ay0, m.az0};
-    float g0[3] = {m.gx0, m.gy0, m.gz0}; // rad/s
+    float g0[3] = {m.gx0, m.gy0, m.gz0};
+
     // =================================================================
-    //  STEP 2: Lever Arm Correction (ย้าย Accel มาที่ Center)
+    //  STEP 2: Lever Arm Correction
     // =================================================================
-    // คำนวณ 9250 -> Center
+    float a0_center[3];
     lever_arm_acc_to_ref_b(a0, g0, off_9250, a0_center);
+
+    // [BUG-03 FIX] init a1_center เสมอ ป้องกัน uninitialized เมื่อ imu1_ok = false
+    float a1_center[3] = {a0_center[0], a0_center[1], a0_center[2]}; // fallback = 9250
     float g1[3] = {0};
     float a1[3] = {0};
     if (m.imu1_ok) {
         a1[0]=m.ax1; a1[1]=m.ay1; a1[2]=m.az1;
         g1[0]=m.gx1; g1[1]=m.gy1; g1[2]=m.gz1;
-
-        // คำนวณ 6050 -> Center
         lever_arm_acc_to_ref_b(a1, g1, off_6050, a1_center);
-    } 
-    // --- 1.2 Create "VIRTUAL SENSOR" (The Reference) ---
-    float virt_a[3], virt_g[3];
-    if (m.imu1_ok) {
-        // Average 9250 + 6050
-        for(int i=0; i<3; i++) {
-            virt_a[i] = (a0_center[i] + a1_center[i]) * 0.5f;
-            virt_g[i] = (g0[i] + g1[i]) * 0.5f;
-      }
-    } else {
-        // Fallback to 9250 only
-        for(int i=0; i<3; i++) {
-            virt_a[i] = a0_center[i];
-            virt_g[i] = g0[i];
-      }
     }
 
-    // --- 1.3 KVH Preparation ---
+    // --- Virtual Sensor (Reference) ---
+    float virt_a[3], virt_g[3];
+    if (m.imu1_ok) {
+        for (int i=0; i<3; i++) {
+            virt_a[i] = (a0_center[i] + a1_center[i]) * 0.5f;
+            virt_g[i] = (g0[i] + g1[i]) * 0.5f;
+        }
+    } else {
+        for (int i=0; i<3; i++) {
+            virt_a[i] = a0_center[i];
+            virt_g[i] = g0[i];
+        }
+    }
+
+    // --- KVH Preparation ---
     float kvh_a_center[3] = {0};
-    float kvh_g_raw[3] = {0};
+    float kvh_g_raw[3]    = {0};
     bool kvh_avail = (m.imu2_ok == 1);
 
     if (kvh_avail) {
         float a2[3] = {m.ax2, m.ay2, m.az2};
         kvh_g_raw[0]=m.gx2; kvh_g_raw[1]=m.gy2; kvh_g_raw[2]=m.gz2;
-        // KVH Accel -> Center
         lever_arm_acc_to_ref_b(a2, kvh_g_raw, off_kvh, kvh_a_center);
     }
 
@@ -616,92 +581,85 @@ static void task_fusion(void*) {
     float fused_g[3];
 
     if (kvh_avail) {
-        // ตรวจสอบและเลือกทีละแกน (Acc)
         fused_a[0] = smart_select(kvh_a_center[0], virt_a[0], &kvh_health.ax, THRESH_ACC_G);
         fused_a[1] = smart_select(kvh_a_center[1], virt_a[1], &kvh_health.ay, THRESH_ACC_G);
         fused_a[2] = smart_select(kvh_a_center[2], virt_a[2], &kvh_health.az, THRESH_ACC_G);
-
-        // ตรวจสอบและเลือกทีละแกน (Gyro)
         fused_g[0] = smart_select(kvh_g_raw[0], virt_g[0], &kvh_health.gx, THRESH_GYRO_RAD);
         fused_g[1] = smart_select(kvh_g_raw[1], virt_g[1], &kvh_health.gy, THRESH_GYRO_RAD);
         fused_g[2] = smart_select(kvh_g_raw[2], virt_g[2], &kvh_health.gz, THRESH_GYRO_RAD);
-    } 
-    else {
-        // ถ้า KVH ดับไปเลย -> ใช้ Virtual ทั้งหมด
-        for(int i=0; i<3; i++) {
+    } else {
+        for (int i=0; i<3; i++) {
             fused_a[i] = virt_a[i];
             fused_g[i] = virt_g[i];
         }
     }
 
     // =================================================================
-    //  STEP 3: MAG SELECTION (Physically Plausible Check)
+    //  STEP 3: MAG SELECTION
     // =================================================================
     float fused_m[3];
     bool use_kvh_mag = false;
-    
-    // ค่าสนามแม่เหล็กประเทศไทย ~45 uT 
-    // เราให้ Range กว้างๆ หน่อย เผื่อรถมีเหล็กเยอะ (Soft iron)
-    const float MAG_MIN_UT = 20.0f;  // ต่ำกว่านี้คือผิดปกติ (หรือสายขาด)
-    const float MAG_MAX_UT = 80.0f;  // สูงกว่านี้คือเจอแม่เหล็กกวน
-    
+
+    const float MAG_MIN_UT = 1.0f;
+    const float MAG_MAX_UT = 500.0f;
+
     if (kvh_avail) {
         float m2_norm = sqrtf(m.mx2*m.mx2 + m.my2*m.my2 + m.mz2*m.mz2);
-        
-        // เช็คเเค่ว่า KVH "สุขภาพดี" ตามหลักฟิสิกส์ไหม
-        // (ไม่ต้องเอาไปลบกับ m0_norm เพราะเราไม่ชัวร์ว่า m0 ถูกไหม)
         if (m2_norm > MAG_MIN_UT && m2_norm < MAG_MAX_UT) {
-             use_kvh_mag = true;
+            use_kvh_mag = true;
         }
     }
-    // การเลือกใช้ค่า
-    if (use_kvh_mag) {
-        // พระเอก (KVH) ปกติ -> ใช้พระเอก
-        fused_m[0] = m.mx2; 
-        fused_m[1] = m.my2; 
-        fused_m[2] = m.mz2;
-    } else {
-        // พระเอกป่วย -> จำใจใช้ตัวแสดงแทน (MPU9250)
-        // ข้อควรระวัง: ถ้า KVH โดนกวน MPU ก็มักจะโดนด้วย แต่ก็ดีกว่าไม่มีข้อมูล
-        fused_m[0] = m.mx0; 
-        fused_m[1] = m.my0; 
-        fused_m[2] = m.mz0;
-    }
-    FusionMode mode = current_mode;
 
-    // --- Mode Change Logic (Re-Align Yaw) ---
+    if (use_kvh_mag) {
+        fused_m[0] = m.mx2; fused_m[1] = m.my2; fused_m[2] = m.mz2;
+    } else {
+        fused_m[0] = m.mx0; fused_m[1] = m.my0; fused_m[2] = m.mz0;
+    }
+
+    // =================================================================
+    //  [BUG-01 FIX] Mode Change Logic — ชั้นเดียว อยู่หลัง fused_m พร้อมแล้ว
+    //
+    //  เดิม: มี 2 ชั้น
+    //    ชั้น 1 (นอก loop): init จาก raw m.mx2/m.mx0  ← inconsistent
+    //    ชั้น 2 (ใน loop) : init จาก fused_m
+    //  แก้: เหลือชั้นเดียว ใช้ fused_m ที่ผ่าน health check แล้วเสมอ
+    // =================================================================
+    FusionMode mode = current_mode; // [BUG-01 FIX] ประกาศครั้งเดียวตรงนี้ ไม่มี shadow
+
     if (mode != prev_mode) {
       if (mode == MODE_EKF) {
         eskf15_init(&ekf);
+        eskf15_set_process_noise(&ekf, 0.05f, 0.001f, 0.0001f, 0.01f);
 
-        // คำนวณทิศปัจจุบัน (เหมือนตอน Start)
-        float curr_yaw = atan2f(fused_m[1], fused_m[0]);
-        curr_yaw += (DECLINATION_DEG * 0.0174533f) + M_PI_2;
+        // ใช้ fused_m ที่ผ่าน MAG SELECTION แล้ว — สม่ำเสมอทุกครั้ง
+        float init_yaw = atan2f(fused_m[1], fused_m[0]);
+        init_yaw += (DECLINATION_DEG * 0.0174533f) + M_PI_2;
+        if (init_yaw >  M_PI) init_yaw -= 2.0f * M_PI;
+        if (init_yaw < -M_PI) init_yaw += 2.0f * M_PI;
 
-        // Force Set Quaternion
-        ekf.q[0] = cosf(curr_yaw * 0.5f);
+        ekf.q[0] = cosf(init_yaw * 0.5f);
         ekf.q[1] = 0.0f;
         ekf.q[2] = 0.0f;
-        ekf.q[3] = sinf(curr_yaw * 0.5f);
+        ekf.q[3] = sinf(init_yaw * 0.5f);
 
-        // Set Noise (สำคัญมาก! ห้ามลืม)
-        eskf15_set_process_noise(&ekf, 0.05f, 0.001f, 0.0001f, 0.01f); // sigma_acc , sigma_gyro , sigma_bg_rw, sigma_ba_rw 
         last_gps_seq_used = 0;
 
-        ESP_LOGI(TAG_FUS, "Re-Align ENU Yaw: %.2f", curr_yaw * 57.2957f);
+        const char* mag_src = use_kvh_mag ? "KVH" : "9250";
+        ESP_LOGW(TAG_FUS, ">>> EKF INIT | Yaw: %.2f deg | Mag src: %s",
+                 init_yaw * 57.2957f, mag_src);
       }
       prev_mode = mode;
     }
+
     // =================================================================
-    //  STEP 4: PREPARE STATE MESSAGE (ประกาศตัวแปร s แค่ครั้งเดียวตรงนี้)
+    //  STEP 4: PREPARE STATE MESSAGE
     // =================================================================
     state_msg_t s{};
     s.mode = (uint8_t)mode;
 
-    s.kvh_age_us = m.kvh_age_us;
+    s.kvh_age_us         = m.kvh_age_us;
     s.kvh_backlog_frames = m.kvh_backlog_frames;
 
-    // --- Fill Raw Data ---
     // IMU0 = 9250
     s.imu0_ax = m.ax0; s.imu0_ay = m.ay0; s.imu0_az = m.az0;
     s.imu0_gx = m.gx0; s.imu0_gy = m.gy0; s.imu0_gz = m.gz0;
@@ -712,7 +670,7 @@ static void task_fusion(void*) {
     s.imu1_ax = m.ax1; s.imu1_ay = m.ay1; s.imu1_az = m.az1;
     s.imu1_gx = m.gx1; s.imu1_gy = m.gy1; s.imu1_gz = m.gz1;
 
-    // IMU2 (KVH)
+    // IMU2 = KVH
     s.imu2_ok = m.imu2_ok;
     s.imu2_ax = m.ax2; s.imu2_ay = m.ay2; s.imu2_az = m.az2;
     s.imu2_gx = m.gx2; s.imu2_gy = m.gy2; s.imu2_gz = m.gz2;
@@ -731,14 +689,13 @@ static void task_fusion(void*) {
         s.imu2_acx = NAN; s.imu2_acy = NAN; s.imu2_acz = NAN;
     }
 
-    // Fused Data
+    // Fused
     s.ax = fused_a[0]; s.ay = fused_a[1]; s.az = fused_a[2];
     s.gx = fused_g[0]; s.gy = fused_g[1]; s.gz = fused_g[2];
 
     s.gps_fix    = hasGps ? g.fix_valid  : 0;
     s.gps_origin = hasGps ? g.origin_set : 0;
-    
-    // GPS Debug Info
+
     if (hasGps) {
         s.gps_E = g.E_m;  s.gps_N = g.N_m;  s.gps_U = g.U_m;
         s.gps_vE = g.E_v; s.gps_vN = g.N_v; s.gps_vU = g.U_v;
@@ -755,38 +712,32 @@ static void task_fusion(void*) {
         s.pos_E = s.pos_N = s.pos_U = 0;
     }
     else if (mode == MODE_AHRS) {
-        ahrs_update(&ahrs, fused_g[0], fused_g[1], fused_g[2], fused_a[0], fused_a[1], fused_a[2],fused_m[0], fused_m[1], fused_m[2], m.dt);
+        ahrs_update(&ahrs,
+                    fused_g[0], fused_g[1], fused_g[2],
+                    fused_a[0], fused_a[1], fused_a[2],
+                    fused_m[0], fused_m[1], fused_m[2], m.dt);
         ahrs_get_rpy_deg(&ahrs, DECLINATION_DEG, &s.roll_deg, &s.pitch_deg, &s.yaw_deg);
     }
     else { // MODE_EKF
-        // --- 1. Remap แกนจาก Board เป็น EKF Standard (X-Forward, Y-Right, Z-Up) ---
-        // 1. Prediction
-        float ekf_a[3] = { fused_a[0], fused_a[1],  fused_a[2] };
-        float ekf_g[3] = { fused_g[0], fused_g[1],  fused_g[2] };
+        float ekf_a[3] = {fused_a[0], fused_a[1], fused_a[2]};
+        float ekf_g[3] = {fused_g[0], fused_g[1], fused_g[2]};
         eskf15_predict(&ekf, ekf_g, ekf_a, m.dt);
 
-        // ประเมินว่าเรือ "จอดสนิท" หรือไม่ จากค่าการหมุน (Gyro) 
         float gyro_norm = sqrtf(ekf_g[0]*ekf_g[0] + ekf_g[1]*ekf_g[1] + ekf_g[2]*ekf_g[2]);
-        
-        // กำหนด Threshold: ถ้าหมุนน้อยกว่า ~1.1 องศา/วินาที ถือว่านิ่ง (0.02 rad/s)
         bool imu_is_still = (gyro_norm < 0.02f);
 
+        if ((!hasGps || !g.fix_valid) && imu_is_still) {
+            float zero_vel[3] = {0.0f, 0.0f, 0.0f};
+            eskf15_update_gps_vel(&ekf, zero_vel, 0.05f, 0.05f);
+        }
 
-        if ( (!hasGps || !g.fix_valid) && imu_is_still) {
-          float zero_vel[3] = {0.0f, 0.0f, 0.0f};
-          // ใช้ sigma น้อยๆ (เช่น 0.05) เพื่อล็อคความเร็วให้เป็น 0
-          eskf15_update_gps_vel(&ekf, zero_vel, 0.05f, 0.05f);
-        }   
-        // 2. GPS Update
+        // GPS Update
         if (hasGps && g.fix_valid && g.origin_set && (g.seq != last_gps_seq_used)) {
             last_gps_seq_used = g.seq;
 
-            
-
-            // 1. ดึงค่า Config ของระยะติดตั้งเสาอากาศ GPS เทียบกับ Center (IMU)
             const mount_offset_t* off_gps = mount_get_config(MOUNT_GPS_MAIN);
             float Rnb[3][3];
-            quat_to_R(ekf.q, Rnb); 
+            quat_to_R(ekf.q, Rnb);
             float l_gps_n[3];
             lever_arm_rotate_to_nav(Rnb, off_gps, l_gps_n);
 
@@ -795,65 +746,47 @@ static void task_fusion(void*) {
             p_ant_pred[1] = ekf.p[1] + l_gps_n[1];
             p_ant_pred[2] = ekf.p[2] + l_gps_n[2];
 
-
-            // 4. คำนวณหา Velocity ที่เสาอากาศ (ถ้าต้องการความละเอียดสูง)
             float v_ant_pred[3];
             lever_arm_gps_vel_pred(ekf.v, Rnb, ekf_g, off_gps, v_ant_pred);
 
             float v2 = 0.0f;
             if (!isnan(g.E_v) && !isnan(g.N_v)) v2 = g.E_v*g.E_v + g.N_v*g.N_v;
 
-            if (v2 > 0.09f) { 
+            if (v2 > 0.09f) {
                 float pos_meas[3] = {g.E_m, g.N_m, g.U_m};
                 float vel_meas[3] = {g.E_v, g.N_v, g.U_v};
-
-                // ส่งตำแหน่ง GPS จริง เทียบกับ ตำแหน่งเสาอากาศที่คาดหวัง
-                // (หมายเหตุ: ขึ้นอยู่กับ Library ESKF ของคุณว่าออกแบบมาให้รับ p_ant_pred หรือจัดการภายใน)
-                // หาก ESKF รับแค่ตำแหน่งดิบ คุณต้องลบ Lever Arm ออกจาก Measurement ก่อนส่งเข้าฟิลเตอร์:
                 float pos_corrected[3] = {
-                pos_meas[0] - l_gps_n[0],
-                pos_meas[1] - l_gps_n[1],
-                pos_meas[2] - l_gps_n[2]
+                    pos_meas[0] - l_gps_n[0],
+                    pos_meas[1] - l_gps_n[1],
+                    pos_meas[2] - l_gps_n[2]
                 };
                 eskf15_update_gps_pos(&ekf, pos_corrected, 2.0f, 10.0f);
                 eskf15_update_gps_vel(&ekf, vel_meas, 0.5f, 5.0f);
-            } 
-            else { // Zero Velocity Update (ZUPT)
+            } else {
                 float zero_vel[3] = {0.0f, 0.0f, 0.0f};
                 eskf15_update_gps_vel(&ekf, zero_vel, 0.01f, 5.0f);
-                // Note: Position update stopped to prevent drift
             }
         }
 
-
-        // 3. Heading & Height Constraint
+        // Heading & Height Constraint
         static uint32_t t_last_correction = 0;
-        if (millis() - t_last_correction >= 10) {  // 20 ms 50 Hz หรือ 10 ms 100 Hz
+        if (millis() - t_last_correction >= 10) {
             t_last_correction = millis();
 
-            float mag_yaw = atan2f(fused_m[1], fused_m[0]); 
+            float mag_yaw = atan2f(fused_m[1], fused_m[0]);
             mag_yaw += (DECLINATION_DEG * 0.0174533f) + M_PI_2;
-            
-            // *** ปรับ Offset ตรงนี้ตามการติดตั้งจริง *** ให้หัวเรือไปอยู่ที่เเกน y โดยทำการ +90 องศา
-            // *** ปรับ Offset ตรงนี้ตามการติดตั้งจริง *** ให้หัวเรือไปอยู่ที่เเกน y โดยทำการ +90 องศา
-            /*
-            if(m.imu2_ok){
-              float yaw_offset = M_PI; 
-              mag_yaw += yaw_offset;
-            }
-            */
-            if (mag_yaw > M_PI)  mag_yaw -= 2.0f*M_PI;
-            if (mag_yaw < -M_PI) mag_yaw += 2.0f*M_PI;
+            if (mag_yaw >  M_PI) mag_yaw -= 2.0f * M_PI;
+            if (mag_yaw < -M_PI) mag_yaw += 2.0f * M_PI;
 
-            eskf15_update_heading(&ekf, mag_yaw, 0.25f);  // ปรับตรงนี้ถ้าช้า 
+            eskf15_update_heading(&ekf, mag_yaw, 0.25f);
             eskf15_update_height_constraint(&ekf, 0.0f, 0.2f);
         }
 
-        // 4. Output State
-        float r,p,y;
+        // Output
+        float r, p, y;
         quat_to_euler(ekf.q, &r, &p, &y);
-        s.roll_deg  = r * 57.2957f ;
-        s.pitch_deg = p * 57.2957f ;
+        s.roll_deg  = r * 57.2957f;
+        s.pitch_deg = p * 57.2957f;
         s.yaw_deg   = y * 57.2957f;
         if (s.yaw_deg < 0) s.yaw_deg += 360.0f;
 
@@ -862,30 +795,22 @@ static void task_fusion(void*) {
         s.bgx = ekf.bg[0];  s.bgy = ekf.bg[1];  s.bgz = ekf.bg[2];
         s.bax = ekf.ba[0];  s.bay = ekf.ba[1];  s.baz = ekf.ba[2];
     }
-    
-    // Debug info
+
     s.imu_skew_us = m.skew_us;
 
     // =================================================================
-    //  STEP 6: SOURCE FLAGS (ใช้ตัวแปร s ตัวเดิม!)
+    //  STEP 6: SOURCE FLAGS
     // =================================================================
     s.source_flags = 0;
-
-    // ถ้า KVH ต่ออยู่ (kvh_avail) และ สุขภาพดี (is_healthy) -> ถือว่าใช้ KVH (Bit = 1)
-    // ถ้าไม่ -> ถือว่าใช้ Virtual (Bit = 0)
-
     if (kvh_avail) {
         if (kvh_health.ax.is_healthy) s.source_flags |= (1 << 0);
         if (kvh_health.ay.is_healthy) s.source_flags |= (1 << 1);
         if (kvh_health.az.is_healthy) s.source_flags |= (1 << 2);
-        
         if (kvh_health.gx.is_healthy) s.source_flags |= (1 << 3);
         if (kvh_health.gy.is_healthy) s.source_flags |= (1 << 4);
         if (kvh_health.gz.is_healthy) s.source_flags |= (1 << 5);
-        
         if (use_kvh_mag)              s.source_flags |= (1 << 6);
     }
-    // ถ้า kvh_avail = false (สายหลุด) ค่าจะเป็น 0 ทั้งหมด = ใช้ Virtual ล้วน
 
     if (qState) xQueueOverwrite(qState, &s);
   }
